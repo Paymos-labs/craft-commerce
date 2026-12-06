@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: craft-commerce
+      - uses: actions/checkout@v4
+        with:
+          repository: Paymos-labs/php-sdk
+          path: php-sdk
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.2"
+          extensions: curl, hash, json, openssl
+      - name: Lint PHP files
+        working-directory: craft-commerce
+        run: find src tests -name "*.php" -print0 | xargs -0 -n1 php -l
+      - name: Validate composer.json
+        working-directory: craft-commerce
+        run: composer validate --no-check-publish
+      - name: Run unit test suite
+        working-directory: craft-commerce
+        run: php tests/run.php

@@ -1,0 +1,60 @@
+{
+  "name": "paymos/craft-commerce",
+  "description": "Official Paymos stablecoin payment gateway for Craft Commerce 5.x (USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 networks).",
+  "type": "craft-plugin",
+  "license": "MIT",
+  "keywords": [
+    "craftcms",
+    "craft-commerce",
+    "payment-gateway",
+    "paymos",
+    "stablecoins",
+    "usdt",
+    "usdc",
+    "crypto"
+  ],
+  "homepage": "https://paymos.io",
+  "support": {
+    "email": "support@paymos.io",
+    "issues": "https://github.com/Paymos-labs/craft-commerce/issues",
+    "source": "https://github.com/Paymos-labs/craft-commerce",
+    "docs": "https://paymos.io/docs/overview"
+  },
+  "authors": [
+    {
+      "name": "Paymos",
+      "email": "support@paymos.io",
+      "homepage": "https://paymos.io"
+    }
+  ],
+  "require": {
+    "php": "^8.2",
+    "craftcms/cms": "^5.0.0",
+    "craftcms/commerce": "^5.0.0",
+    "paymos/php-sdk": "^1.13"
+  },
+  "autoload": {
+    "psr-4": {
+      "Paymos\\CraftCommerce\\": "src/"
+    }
+  },
+  "extra": {
+    "name": "Paymos for Craft Commerce",
+    "handle": "paymos-commerce",
+    "developer": "Paymos",
+    "developerUrl": "https://paymos.io",
+    "documentationUrl": "https://paymos.io/docs/overview",
+    "changelogUrl": "https://raw.githubusercontent.com/Paymos-labs/craft-commerce/main/CHANGELOG.md",
+    "class": "Paymos\\CraftCommerce\\Plugin"
+  },
+  "scripts": {
+    "test": "php tests/run.php"
+  },
+  "config": {
+    "sort-packages": true,
+    "allow-plugins": {
+      "craftcms/plugin-installer": true,
+      "yiisoft/yii2-composer": true
+    }
+  }
+}
