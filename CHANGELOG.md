@@ -1,5 +1,11 @@
 # Release Notes for Paymos for Craft Commerce
 
+## 1.0.1 - 2026-12-06
+
+### Fixed
+- Aligned gateway invoice and refund ID extraction with canonical Paymos Merchant API v1 wire fields (`invoice_id`, `payment_url`, `withdrawal_id`).
+- Updated CI workflow to check out `Paymos-labs/php-sdk` alongside the plugin test suite.
+
 ## 1.0.0 - 2026-12-06
 
 ### Added
