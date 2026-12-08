@@ -1,6 +1,6 @@
 {
   "name": "paymos/craft-commerce",
-  "description": "Official Paymos stablecoin payment gateway for Craft Commerce 5.x (USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 networks).",
+  "description": "Official Paymos custodial payment gateway for Craft Commerce 5.x — accept USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 networks.",
   "type": "craft-plugin",
   "license": "MIT",
   "keywords": [

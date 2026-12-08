@@ -1,11 +1,11 @@
-{% from '_includes/forms' import autosuggestField, selectField, textField %}
+{% from '_includes/forms' import autosuggestField, selectField %}
 
 {{ autosuggestField({
     label: 'API Key'|t('paymos-commerce'),
-    instructions: 'Payment API key from your Paymos Dashboard (pk_test_* for Sandbox, pk_live_* for Production). Environment variables such as $PAYMOS_API_KEY are supported.'|t('paymos-commerce'),
+    instructions: 'Payment API key from your Paymos Dashboard (pk_test_* for Sandbox, pk_live_* for Production; do not use Payout rk_* keys). Environment variables such as $PAYMOS_API_KEY are supported.'|t('paymos-commerce'),
     id: 'apiKey',
     name: 'apiKey',
-    value: gateway.apiKey(false),
+    value: gateway.getApiKey(false),
     suggestEnvVars: true,
     required: true,
     errors: gateway.getErrors('apiKey')
@@ -13,10 +13,10 @@
 
 {{ autosuggestField({
     label: 'API Secret'|t('paymos-commerce'),
-    instructions: 'Payment API secret (sk_test_* or sk_live_*). Store in .env as $PAYMOS_API_SECRET.'|t('paymos-commerce'),
+    instructions: 'Payment API secret matching your API Key environment (sk_test_* for Sandbox or sk_live_* for Production). Store in .env as $PAYMOS_API_SECRET.'|t('paymos-commerce'),
     id: 'apiSecret',
     name: 'apiSecret',
-    value: gateway.apiSecret(false),
+    value: gateway.getApiSecret(false),
     suggestEnvVars: true,
     required: true,
     errors: gateway.getErrors('apiSecret')
@@ -24,10 +24,10 @@
 
 {{ autosuggestField({
     label: 'Project ID'|t('paymos-commerce'),
-    instructions: 'Target Paymos Project UUID from Developers -> Projects. Store in .env as $PAYMOS_PROJECT_ID.'|t('paymos-commerce'),
+    instructions: 'Paymos Project ID (prj_...) from Projects in the Paymos Dashboard. Store in .env as $PAYMOS_PROJECT_ID.'|t('paymos-commerce'),
     id: 'projectId',
     name: 'projectId',
-    value: gateway.projectId(false),
+    value: gateway.getProjectId(false),
     suggestEnvVars: true,
     required: true,
     errors: gateway.getErrors('projectId')
@@ -35,41 +35,20 @@
 
 {{ autosuggestField({
     label: 'Webhook Secret'|t('paymos-commerce'),
-    instructions: 'Endpoint signing secret (whsec_*) used to verify the X-Webhook-Signature header. Store in .env as $PAYMOS_WEBHOOK_SECRET.'|t('paymos-commerce'),
+    instructions: 'Endpoint signing secret (whsec_*) used to verify the X-Webhook-Signature header. Register the Craft Commerce Webhook URL shown below in the Paymos Dashboard under Developers -> Webhooks. Store in .env as $PAYMOS_WEBHOOK_SECRET.'|t('paymos-commerce'),
     id: 'webhookSecret',
     name: 'webhookSecret',
-    value: gateway.webhookSecret(false),
+    value: gateway.getWebhookSecret(false),
     suggestEnvVars: true,
     errors: gateway.getErrors('webhookSecret')
 }) }}
 
 {{ selectField({
-    label: 'Default Network (Optional)'|t('paymos-commerce'),
-    instructions: 'Leave empty to let buyers select any enabled network on the Paymos hosted checkout page.'|t('paymos-commerce'),
+    label: 'Default Network (Optional, Crypto Orders Only)'|t('paymos-commerce'),
+    instructions: 'Applies only to crypto-denominated orders (USDT, USDC, USD1, DAI, XAUT) and is automatically omitted for fiat currencies (USD, EUR, etc.) or incompatible asset/network pairs. Leave empty to let buyers select any enabled network on Paymos checkout.'|t('paymos-commerce'),
     id: 'defaultNetwork',
     name: 'defaultNetwork',
-    value: gateway.defaultNetwork(false),
+    value: gateway.getDefaultNetwork(false),
     options: networks,
     errors: gateway.getErrors('defaultNetwork')
 }) }}
-
-{{ autosuggestField({
-    label: 'API Base URL'|t('paymos-commerce'),
-    instructions: 'Defaults to https://api.paymos.io.'|t('paymos-commerce'),
-    id: 'apiBaseUrl',
-    name: 'apiBaseUrl',
-    value: gateway.apiBaseUrl(false),
-    suggestEnvVars: true,
-    errors: gateway.getErrors('apiBaseUrl')
-}) }}
-
-{% if gateway.id %}
-    {{ textField({
-        label: 'Webhook URL'|t('paymos-commerce'),
-        instructions: 'Register this URL in the Paymos Dashboard under Developers -> Webhooks.'|t('paymos-commerce'),
-        id: 'webhookUrl',
-        value: gateway.getWebhookUrl(),
-        readonly: true,
-        disabled: true
-    }) }}
-{% endif %}

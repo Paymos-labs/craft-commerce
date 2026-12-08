@@ -62,7 +62,7 @@ class PaymosResponse implements RequestResponseInterface
     /**
      * @param array<string, mixed> $data
      */
-    public static function processing(string $reference, array $data = [], string $message = 'Awaiting on-chain confirmation.'): self
+    public static function processing(string $reference, array $data = [], string $message = 'Refund initiated and awaiting settlement.'): self
     {
         return new self(
             status: self::STATUS_PROCESSING,
@@ -85,6 +85,16 @@ class PaymosResponse implements RequestResponseInterface
             message: $message,
             code: $code
         );
+    }
+
+    /**
+     * Alias for error() for clear failure semantics in gateway exception boundaries.
+     *
+     * @param array<string, mixed> $data
+     */
+    public static function failure(string $message, string $reference = '', array $data = [], string $code = 'error'): self
+    {
+        return self::error($message, $reference, $data, $code);
     }
 
     public function isSuccessful(): bool

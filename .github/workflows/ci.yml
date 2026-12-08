@@ -8,6 +8,10 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ["8.2", "8.3", "8.4"]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -18,14 +22,17 @@ jobs:
           path: php-sdk
       - uses: shivammathur/setup-php@v2
         with:
-          php-version: "8.2"
+          php-version: ${{ matrix.php }}
           extensions: curl, hash, json, openssl
-      - name: Lint PHP files
+          tools: composer
+      - name: Verify PHP SDK autoload availability
+        run: test -f php-sdk/src/Client.php
+      - name: Lint all PHP files
         working-directory: craft-commerce
         run: find src tests -name "*.php" -print0 | xargs -0 -n1 php -l
       - name: Validate composer.json
         working-directory: craft-commerce
         run: composer validate --no-check-publish
-      - name: Run unit test suite
+      - name: Run full test suite
         working-directory: craft-commerce
         run: php tests/run.php

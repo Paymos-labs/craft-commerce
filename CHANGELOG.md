@@ -1,5 +1,29 @@
 # Release Notes for Paymos for Craft Commerce
 
+## 1.1.0 - 2026-12-08
+
+### Security
+- Prevented early order completion in `completePurchase()` for unpaid, pending, underpaid, or confirming invoices (never returns `STATUS_PROCESSING`, which marks Craft Commerce orders complete; redirects back to validated `payment_url` or returns a non-completing failure instead).
+- Added live reverse verification (`GET /v1/invoices/{id}` via `Paymos\Plugin\InvoiceReverseVerifier`), gateway ownership isolation (`gatewayId`), `project_id` / `order.external_id` / `is_test` (Sandbox vs Production) pinning, and live-order `AmountGuard` verification against cart-mutation bypass in both `processWebHook()` and `completePurchase()`.
+- Strictly pinned API origin to `https://api.paymos.io` (`CredentialSet` validation in rules and runtime) and checkout redirects to canonical `payment_url` on `https://checkout.paymos.io` (dropped retired `checkout_url` fallback and rejected control characters, userinfo, and non-443 ports).
+- Added `getTransactionHashFromWebhook()` mutex locking, commit-aware `event_id` deduplication via `Paymos\Webhook\WebhookEventProcessor` + `CraftEventStore`, 1 MiB raw webhook body limit (`413`), and strict HTTP status codes (`401`/`400`/`403`/`409`/`413`/`500`).
+- Removed customer email PII from outgoing `client_id` payloads; now sends an opaque sanitized order reference.
+
+### Added
+- Reconciled `withdrawal.*` refund webhooks (`data.type === "refund"`) via `StatusMapper::withdrawalAction()` and `VerifiedRefund::fromApi()` (`GET /v1/refunds/{id}` + `GET /v1/invoices/{invoice_id}`), finalizing `TYPE_REFUND` transactions cleanly so Craft Commerce marks orders refunded and deducts `refundableAmountForTransaction()`.
+- Added prior open invoice cancellation via `Paymos\Plugin\InvoiceReplacement::close()` before issuing replacement invoices on checkout retry.
+- Added `transactionSupportsRefund()` concurrent refund guard and deterministic full-refund `external_order_id` derived from the parent purchase transaction hash.
+- Added comprehensive settings validation in `Gateway::defineRules()` (rejecting Payout `rk_*` keys, mismatched Sandbox/Production secrets, non-`prj_*` project IDs, invalid `whsec_*` secrets, unknown networks, and untrusted base URLs).
+- Added end-to-end automated tests for `Gateway`, `Plugin`, `CraftEventStore`, `PaymosMapper`, `PaymosResponse`, and canonical `sdk-conformance` signing/webhook vectors across PHP 8.2, 8.3, and 8.4.
+
+### Fixed
+- Omitted `network` automatically on all fiat-denominated invoices and incompatible crypto asset/network pairs (validating all 5 Paymos crypto assets against the 13 canonical deposit networks).
+- Preserved full decimal precision for 3-decimal fiat (`KWD`, `BHD`, `OMR`), 0-decimal fiat (`JPY`, `KRW`), and 6-decimal crypto assets (`USDT`, `USDC`, `USD1`, `DAI`, and gold-backed `XAUT`), and allowed free `$0` line items (`unit_amount = "0"`) while omitting `products[]` on multi-currency orders.
+- Guarded `App::parseEnv()` against non-string (`bool`/`null`) returns under `declare(strict_types=1)`.
+- Returned HTTP `409` on unmatched webhooks for retry safety and HTTP `500` when transaction persistence fails, with structured `Craft::error` / `Craft::warning` logging.
+- Wrapped `purchase()`, `completePurchase()`, and `refund()` in `try/catch (\Throwable)` with safe buyer-facing error responses to protect Craft mutex cleanup.
+- Set `supportsPartialPayment()` and `cpPaymentsEnabled()` to `false`, removed redundant `updateOrderPaidInformation()`, removed duplicate Webhook URL and custom API Base URL fields from `gatewaySettings.twig`, and corrected Project ID setup instructions.
+
 ## 1.0.1 - 2026-12-06
 
 ### Fixed

@@ -3,31 +3,17 @@
 declare(strict_types=1);
 
 /**
- * Zero-dependency PHP 8.2 test suite for paymos/craft-commerce.
- * Exercises PaymosMapper, PaymosResponse, Craft CMS 5 composer metadata,
- * SVG icon, CHANGELOG, PHP syntax, and paymos/php-sdk integration contracts.
+ * Comprehensive zero-dependency PHP 8.2+ test suite for paymos/craft-commerce.
+ * Covers PaymosMapper, PaymosResponse, CraftEventStore, Plugin, Gateway end-to-end
+ * (all C1–C6, H1–H6, M1–M5, L1–L2 requirements), Craft Plugin Store metadata,
+ * and canonical sdk-conformance signing & webhook vectors.
  */
 
 $root = dirname(__DIR__);
 
-// Minimal interface stub so PaymosResponse can be tested without installing full Craft CMS vendor tree.
-if (!interface_exists('craft\\commerce\\base\\RequestResponseInterface')) {
-    eval('namespace craft\\commerce\\base; interface RequestResponseInterface {
-        public function isSuccessful(): bool;
-        public function isProcessing(): bool;
-        public function isRedirect(): bool;
-        public function getRedirectMethod(): string;
-        public function getRedirectData(): array;
-        public function getRedirectUrl(): string;
-        public function getTransactionReference(): string;
-        public function getCode(): string;
-        public function getData(): mixed;
-        public function getMessage(): string;
-        public function redirect(): void;
-    }');
-}
+require_once __DIR__ . '/Stubs.php';
 
-// Autoload Paymos\ from sibling php-sdk if vendor/ is not installed
+// Autoload Paymos\CraftCommerce\ and Paymos\ (from vendor/ or sibling php-sdk)
 $vendorAutoload = $root . '/vendor/autoload.php';
 if (is_file($vendorAutoload)) {
     require_once $vendorAutoload;
@@ -40,6 +26,7 @@ if (is_file($vendorAutoload)) {
             if (is_file($path)) {
                 require_once $path;
             }
+
             return;
         }
         if (str_starts_with($class, 'Paymos\\')) {
@@ -52,9 +39,121 @@ if (is_file($vendorAutoload)) {
     });
 }
 
+use craft\commerce\elements\Order;
+use craft\commerce\models\LineItem;
+use craft\commerce\models\payments\OffsitePaymentForm;
+use craft\commerce\models\Transaction;
+use craft\commerce\Plugin as CommercePlugin;
+use craft\commerce\records\Transaction as TransactionRecord;
+use craft\commerce\services\Gateways;
+use craft\events\RegisterComponentTypesEvent;
+use craft\helpers\App;
+use craft\web\Request;
+use craft\web\Response;
+use Paymos\Client;
+use Paymos\ClientConfig;
+use Paymos\CraftCommerce\gateways\Gateway;
+use Paymos\CraftCommerce\Plugin;
 use Paymos\CraftCommerce\responses\PaymosResponse;
+use Paymos\CraftCommerce\services\CraftEventStore;
 use Paymos\CraftCommerce\services\PaymosMapper;
+use Paymos\Http\HttpResponse;
+use Paymos\Http\MockTransport;
+use Paymos\Http\RequestSigner;
+use Paymos\Http\TransportInterface;
 use Paymos\Webhook\WebhookVerifier;
+use yii\base\Event;
+
+/**
+ * Testable Gateway subclass that injects MockTransport and deterministic clock
+ * while running the real Gateway::createClient() and credential checks.
+ */
+final class TestableGateway extends Gateway
+{
+    public ?TransportInterface $transport = null;
+    public int $fixedNow = 1700000000;
+
+    protected function createHttpTransport(): ?TransportInterface
+    {
+        return $this->transport;
+    }
+
+    protected function createClock(): ?callable
+    {
+        $now = $this->fixedNow;
+
+        return static fn (): int => $now;
+    }
+}
+
+function reset_env(): void
+{
+    Craft::$app = new TestCraftApp();
+    Craft::resetLogs();
+    CommercePlugin::getInstance()->getTransactions()->reset();
+    App::$env = [];
+    Event::reset();
+}
+
+function make_gateway(
+    ?TransportInterface $transport = null,
+    bool $sandbox = true,
+    int $id = 7,
+    string $projectId = 'prj_craft_1',
+    string $webhookSecret = 'whsec_test_secret',
+    ?string $defaultNetwork = null,
+    int $now = 1700000000
+): TestableGateway {
+    $gw = new TestableGateway();
+    $gw->id = $id;
+    $gw->setApiKey($sandbox ? 'pk_test_key' : 'pk_live_key');
+    $gw->setApiSecret($sandbox ? 'sk_test_secret' : 'sk_live_secret');
+    $gw->setProjectId($projectId);
+    $gw->setWebhookSecret($webhookSecret);
+    $gw->setDefaultNetwork($defaultNetwork);
+    $gw->transport = $transport;
+    $gw->fixedNow = $now;
+
+    return $gw;
+}
+
+/**
+ * @param array<string, mixed> $body
+ */
+function json_response(int $status, array $body): HttpResponse
+{
+    return new HttpResponse($status, json_encode($body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES), ['Content-Type' => 'application/json']);
+}
+
+/**
+ * @param array<string, mixed> $payload
+ * @return array{raw: string, signature: string}
+ */
+function sign_webhook(array $payload, string $secret = 'whsec_test_secret', int $ts = 1700000000): array
+{
+    $raw = json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+    $sig = hash_hmac('sha256', "{$ts}.{$raw}", $secret);
+
+    return ['raw' => $raw, 'signature' => "t={$ts},v1={$sig}"];
+}
+
+function set_webhook_request(string $rawBody, string $signature): void
+{
+    $headers = $signature !== '' ? ['X-Webhook-Signature' => $signature] : [];
+    Craft::$app->request = new Request($rawBody, $headers);
+    Craft::$app->response = new Response();
+}
+
+function has_log(string $level, string $substring): bool
+{
+    foreach (Craft::$logs as $entry) {
+        if ($entry['level'] === $level && str_contains($entry['message'], $substring)) {
+            return true;
+        }
+    }
+
+    return false;
+}
 
 function assert_eq(mixed $expected, mixed $actual, string $msg = ''): void
 {
@@ -72,129 +171,1265 @@ function assert_true(bool $cond, string $msg = 'Assertion failed'): void
     }
 }
 
-function test_build_invoice_payload_canonical_decimal_and_products(): void
-{
-    $payload = PaymosMapper::buildInvoicePayload(
-        projectId: 'proj_12345',
-        amount: 49.90,
-        currency: 'usdt',
-        externalOrderId: 'tx_hash_abc',
-        defaultNetwork: 'trc20',
-        clientId: 'buyer@example.com',
-        lineItems: [
-            ['title' => 'Pro Plan', 'description' => 'Annual seat', 'quantity' => 1, 'unitAmount' => '49.90'],
-        ]
-    );
+// ── Conformance Vectors (plugins/sdk-conformance/contract.json) ───────────────
 
-    assert_eq('proj_12345', $payload['project_id']);
-    assert_eq('49.9', $payload['amount']);
-    assert_eq('USDT', $payload['currency']);
-    assert_eq('tx_hash_abc', $payload['external_order_id']);
-    assert_eq('TRC20', $payload['network']);
-    assert_eq('buyer@example.com', $payload['client_id']);
-    assert_eq(1, count($payload['products']));
-    assert_eq('Pro Plan', $payload['products'][0]['title']);
+function test_conformance_post_signing_vector(): void
+{
+    $body = '{"amount":"10.00"}';
+    $auth = RequestSigner::authorizationHeader(
+        'pk_test_key',
+        'sk_test_secret',
+        '1700000000',
+        'POST',
+        '/v1/invoices',
+        '',
+        $body
+    );
+    assert_eq('HMAC-SHA256 pk_test_key:AS+pbf8GlSGee9Oh5XhpasBpXB488AGEoqjDMx+dwak=', $auth);
+
+    // Verify full Paymos\Client transport emits canonical Authorization & X-Request-Timestamp headers
+    $transport = new MockTransport([json_response(201, ['invoice_id' => 'inv_vec'])]);
+    $client = new Client(new ClientConfig('pk_test_key', 'sk_test_secret'), $transport, static fn () => 1700000000);
+    $client->invoices()->create(['amount' => '10.00']);
+    $req = $transport->requests()[0];
+    assert_eq('1700000000', $req['headers']['X-Request-Timestamp']);
+    assert_eq('HMAC-SHA256 pk_test_key:AS+pbf8GlSGee9Oh5XhpasBpXB488AGEoqjDMx+dwak=', $req['headers']['Authorization']);
 }
 
-function test_build_invoice_payload_rejects_unknown_network(): void
+function test_conformance_post_empty_body_signing_vector(): void
 {
+    $auth = RequestSigner::authorizationHeader(
+        'pk_test_key',
+        'sk_test_secret',
+        '1700000000',
+        'POST',
+        '/v1/invoices/inv_74BPZFhr9qy9Uz2fbRkdJX/cancel',
+        '',
+        ''
+    );
+    assert_eq('HMAC-SHA256 pk_test_key:3vOr/bIyVDPQWapX33E1H5tdzAseP+orHIX0q/HNuR8=', $auth);
+}
+
+function test_conformance_get_query_signing_vector(): void
+{
+    $auth = RequestSigner::authorizationHeader(
+        'pk_test_key',
+        'sk_test_secret',
+        '1700000000',
+        'GET',
+        '/v1/invoices',
+        '?limit=50&project_id=prj%2Fa&status=paid&status=paid_over',
+        ''
+    );
+    assert_eq('HMAC-SHA256 pk_test_key:O8M5GGSzzJAgj5w1jDViIWS4njJvohvnZi7+twuG+e0=', $auth);
+}
+
+function test_conformance_webhook_vector(): void
+{
+    $rawBody = '{"event_id":"evt_123","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_123"}}';
+    $header = 't=1700000000,v1=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff,v1=8f62822925c2d12af1b822edcc1e9392ce064c20d003cbbc11f131485348005b';
+    $verifier = new WebhookVerifier('whsec_test_secret', 300);
+    $decoded = $verifier->decodeVerifiedPayload($header, $rawBody, 1700000000);
+    assert_eq('evt_123', $decoded['event_id']);
+    assert_eq('invoice.paid', $decoded['event_type']);
+    assert_eq('inv_123', $decoded['data']['invoice_id']);
+}
+
+// ── C1: Unauthenticated Free Order Completion in completePurchase() ───────────
+
+function test_c1_complete_purchase_never_returns_processing_for_open_or_confirming_states(): void
+{
+    foreach (['awaiting_client', 'awaiting_payment', 'underpaid_waiting', 'confirming'] as $status) {
+        reset_env();
+        $order = new Order();
+        $order->totalPrice = 50.00;
+        $order->currency = 'USD';
+        $order->paymentCurrency = 'USD';
+
+        $tx = new Transaction();
+        $tx->gatewayId = 7;
+        $tx->hash = 'hash_c1_' . $status;
+        $tx->reference = 'inv_c1_' . $status;
+        $tx->paymentAmount = 50.00;
+        $tx->paymentCurrency = 'USD';
+        $tx->setOrder($order);
+
+        // Case 1: trusted payment_url present -> non-completing redirect (NOT processing!)
+        $transport = new MockTransport([
+            json_response(200, [
+                'invoice_id' => $tx->reference,
+                'project_id' => 'prj_craft_1',
+                'status' => $status,
+                'is_test' => true,
+                'payment_url' => 'https://checkout.paymos.io/i/' . $tx->reference,
+                'order' => ['external_id' => $tx->hash, 'amount' => '50.00', 'currency' => 'USD'],
+            ]),
+        ]);
+        $gw = make_gateway($transport);
+        $res = $gw->completePurchase($tx);
+        assert_true(!$res->isProcessing(), "C1 violated: {$status} must NEVER return processing");
+        assert_true(!$res->isSuccessful(), "C1 violated: {$status} must NEVER return success");
+        assert_true($res->isRedirect(), "Expected non-completing redirect for {$status}");
+        assert_eq('https://checkout.paymos.io/i/' . $tx->reference, $res->getRedirectUrl());
+
+        // Case 2: no payment_url -> non-completing failure (NOT processing!)
+        $transport2 = new MockTransport([
+            json_response(200, [
+                'invoice_id' => $tx->reference,
+                'project_id' => 'prj_craft_1',
+                'status' => $status,
+                'is_test' => true,
+                'order' => ['external_id' => $tx->hash, 'amount' => '50.00', 'currency' => 'USD'],
+            ]),
+        ]);
+        $gw2 = make_gateway($transport2);
+        $res2 = $gw2->completePurchase($tx);
+        assert_true(!$res2->isProcessing(), "C1 violated without payment_url for {$status}");
+        assert_true(!$res2->isSuccessful(), "C1 violated without payment_url for {$status}");
+        assert_true(!$res2->isRedirect());
+        assert_eq('Payment is not yet confirmed.', $res2->getMessage());
+    }
+}
+
+function test_c1_complete_purchase_succeeds_only_on_verified_paid_or_paid_over(): void
+{
+    foreach (['paid', 'paid_over'] as $status) {
+        reset_env();
+        $order = new Order();
+        $order->totalPrice = 25.50;
+        $order->currency = 'USD';
+        $order->paymentCurrency = 'USD';
+
+        $tx = new Transaction();
+        $tx->gatewayId = 7;
+        $tx->hash = 'hash_ok_' . $status;
+        $tx->reference = 'inv_ok_' . $status;
+        $tx->paymentAmount = 25.50;
+        $tx->paymentCurrency = 'USD';
+        $tx->setOrder($order);
+
+        $transport = new MockTransport([
+            json_response(200, [
+                'invoice_id' => $tx->reference,
+                'project_id' => 'prj_craft_1',
+                'status' => $status,
+                'is_test' => true,
+                'order' => ['external_id' => $tx->hash, 'amount' => '25.50', 'currency' => 'USD'],
+            ]),
+        ]);
+        $res = make_gateway($transport)->completePurchase($tx);
+        assert_true($res->isSuccessful(), "Expected success for verified {$status}");
+        assert_eq($tx->reference, $res->getTransactionReference());
+    }
+}
+
+// ── C2: Fiat Invoices & Canonical (asset, network) Compatibility ──────────────
+
+function test_c2_fiat_invoices_always_omit_network(): void
+{
+    foreach (['USD', 'EUR', 'GBP', 'KWD', 'JPY'] as $fiat) {
+        $payload = PaymosMapper::buildInvoicePayload(
+            projectId: 'prj_123',
+            amount: '49.90',
+            currency: $fiat,
+            externalOrderId: 'tx_fiat_' . $fiat,
+            defaultNetwork: 'TRC20'
+        );
+        assert_true(!array_key_exists('network', $payload), "Fiat currency {$fiat} must omit network");
+        assert_eq($fiat, $payload['currency']);
+    }
+}
+
+function test_c2_crypto_asset_network_compatibility_and_unknown_network(): void
+{
+    $expectedNetworks = ['TRC20', 'ERC20', 'BEP20', 'POLYGON', 'ARBITRUM', 'OPTIMISM', 'BASE', 'TON', 'AVAX', 'SOL', 'NEAR', 'SUI', 'PLASMA'];
+    foreach ($expectedNetworks as $net) {
+        assert_true(array_key_exists($net, PaymosMapper::SUPPORTED_NETWORKS), "Missing network {$net}");
+    }
+    assert_eq(13, count(PaymosMapper::SUPPORTED_NETWORKS) - 1);
+
+    // Valid pairs include network
+    foreach ([
+        ['USDT', 'TRC20'],
+        ['USDT', 'PLASMA'],
+        ['USDC', 'BASE'],
+        ['USDC', 'SUI'],
+        ['USD1', 'SOL'],
+        ['DAI', 'ERC20'],
+        ['XAUT', 'ERC20'],
+    ] as [$asset, $net]) {
+        $payload = PaymosMapper::buildInvoicePayload('prj_1', '10', $asset, 'ord_1', $net);
+        assert_eq($net, $payload['network'] ?? null, "Expected {$asset}+{$net} to include network");
+    }
+
+    // Incompatible pairs omit network cleanly
+    foreach ([
+        ['USDC', 'TRC20'],
+        ['USDT', 'BASE'],
+        ['USDT', 'SUI'],
+        ['XAUT', 'SOL'],
+        ['DAI', 'POLYGON'],
+        ['USD1', 'TRC20'],
+    ] as [$asset, $net]) {
+        $payload = PaymosMapper::buildInvoicePayload('prj_1', '10', $asset, 'ord_1', $net);
+        assert_true(!array_key_exists('network', $payload), "Incompatible pair {$asset}+{$net} must omit network");
+    }
+
+    // Unknown network code throws InvalidArgumentException
     $threw = false;
     try {
-        PaymosMapper::buildInvoicePayload('proj_1', '10.00', 'USDC', 'order_1', 'INVALID_NET');
+        PaymosMapper::buildInvoicePayload('prj_1', '10.00', 'USDC', 'order_1', 'INVALID_NET');
     } catch (\InvalidArgumentException) {
         $threw = true;
     }
-    assert_true($threw, 'Expected InvalidArgumentException on unsupported network');
+    assert_true($threw, 'Expected InvalidArgumentException on unknown network code');
 }
 
-function test_supported_networks_include_all_thirteen_canonical_chains(): void
+// ── C3: Webhook Idempotency, Deduplication & Mutex Locking ────────────────────
+
+function test_c3_get_transaction_hash_from_webhook(): void
 {
-    $expected = ['TRC20', 'ERC20', 'BEP20', 'POLYGON', 'ARBITRUM', 'OPTIMISM', 'BASE', 'TON', 'AVAX', 'SOL', 'NEAR', 'SUI', 'PLASMA'];
-    foreach ($expected as $net) {
-        assert_true(array_key_exists($net, PaymosMapper::SUPPORTED_NETWORKS), "Missing network {$net}");
+    reset_env();
+    $gw = make_gateway();
+
+    // Invoice event -> order.external_id
+    Craft::$app->request = new Request(json_encode([
+        'event_type' => 'invoice.paid',
+        'data' => ['invoice_id' => 'inv_1', 'order' => ['external_id' => 'tx_hash_99']],
+    ], JSON_THROW_ON_ERROR));
+    assert_eq('tx_hash_99', $gw->getTransactionHashFromWebhook());
+
+    // Refund event -> parent hash parsed from deterministic craft_refund_{parentHash}
+    Craft::$app->request = new Request(json_encode([
+        'event_type' => 'withdrawal.completed',
+        'data' => ['type' => 'refund', 'withdrawal_id' => 'wdr_1', 'external_order_id' => 'craft_refund_parent_tx_42'],
+    ], JSON_THROW_ON_ERROR));
+    assert_eq('parent_tx_42', $gw->getTransactionHashFromWebhook());
+
+    // Oversized body -> null
+    Craft::$app->request = new Request(str_repeat('a', Gateway::MAX_WEBHOOK_BODY_BYTES + 1));
+    assert_eq(null, $gw->getTransactionHashFromWebhook());
+
+    // Malformed / JSON list / unsafe chars -> null
+    Craft::$app->request = new Request('[1,2,3]');
+    assert_eq(null, $gw->getTransactionHashFromWebhook());
+    Craft::$app->request = new Request('{"event_type":"invoice.paid","data":{"order":{"external_id":"bad/chars:!"}}}');
+    assert_eq(null, $gw->getTransactionHashFromWebhook());
+}
+
+function test_c3_webhook_dedup_cache_flush_and_stale_terminal_protection(): void
+{
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $order = new Order();
+    $order->totalPrice = 100.00;
+    $order->currency = 'USD';
+    $order->paymentCurrency = 'USD';
+
+    $tx = new Transaction();
+    $tx->gatewayId = 7;
+    $tx->hash = 'tx_c3_1';
+    $tx->reference = 'inv_c3_1';
+    $tx->status = TransactionRecord::STATUS_REDIRECT;
+    $tx->paymentAmount = 100.00;
+    $tx->paymentCurrency = 'USD';
+    $tx->amount = 100.00;
+    $tx->currency = 'USD';
+    $tx->setOrder($order);
+    $txService->add($tx);
+
+    $liveInvoice = [
+        'invoice_id' => 'inv_c3_1',
+        'project_id' => 'prj_craft_1',
+        'status' => 'paid',
+        'is_test' => true,
+        'order' => ['external_id' => 'tx_c3_1', 'amount' => '100.00', 'currency' => 'USD'],
+    ];
+
+    $transport = new MockTransport([json_response(200, $liveInvoice)]);
+    $gw = make_gateway($transport);
+
+    $event1 = [
+        'event_id' => 'evt_c3_paid_1',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => $liveInvoice,
+    ];
+    $signed1 = sign_webhook($event1);
+    set_webhook_request($signed1['raw'], $signed1['signature']);
+    $res1 = $gw->processWebHook();
+    assert_eq(200, $res1->statusCode);
+    assert_eq('success', $res1->data['outcome']);
+    assert_eq(1, count($txService->getChildrenByTransactionId((int) $tx->id)));
+    assert_eq(1, $order->paidInfoUpdateCalls, 'saveTransaction updates paid info once (no redundant second call)');
+
+    // Redelivery with same event_id -> deduplicated before any HTTP call
+    set_webhook_request($signed1['raw'], $signed1['signature']);
+    $res2 = $gw->processWebHook();
+    assert_eq(200, $res2->statusCode);
+    assert_true($res2->data['duplicate'] === true);
+    assert_eq(1, count($txService->getChildrenByTransactionId((int) $tx->id)));
+    assert_eq(1, count($transport->requests()));
+
+    // Flush cache and redeliver with a brand-new event_id -> still blocked by isTransactionSuccessful()
+    Craft::$app->cache->flush();
+    $event2 = $event1;
+    $event2['event_id'] = 'evt_c3_paid_2';
+    $signed2 = sign_webhook($event2);
+    set_webhook_request($signed2['raw'], $signed2['signature']);
+    $res3 = $gw->processWebHook();
+    assert_eq(200, $res3->statusCode);
+    assert_eq('already_settled', $res3->data['status']);
+    assert_eq(1, count($txService->getChildrenByTransactionId((int) $tx->id)));
+
+    // Stale invoice.expired after settlement -> MUST NOT append STATUS_FAILED
+    $staleExpired = [
+        'event_id' => 'evt_c3_expired_stale',
+        'event_type' => 'invoice.expired',
+        'version' => 1,
+        'occurred_at' => 1700000005,
+        'data' => array_merge($liveInvoice, ['status' => 'expired']),
+    ];
+    $signed3 = sign_webhook($staleExpired);
+    set_webhook_request($signed3['raw'], $signed3['signature']);
+    $res4 = $gw->processWebHook();
+    assert_eq(200, $res4->statusCode);
+    assert_eq('already_settled', $res4->data['status']);
+    assert_eq(1, count($txService->getChildrenByTransactionId((int) $tx->id)));
+}
+
+function test_c3_in_flight_event_returns_409_and_does_not_commit(): void
+{
+    reset_env();
+    $gw = make_gateway();
+    $event = [
+        'event_id' => 'evt_inflight_1',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => [
+            'invoice_id' => 'inv_1',
+            'project_id' => 'prj_craft_1',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => ['external_id' => 'h1', 'amount' => '10.00', 'currency' => 'USD'],
+        ],
+    ];
+    // Pre-acquire the in-flight lock to simulate a concurrent worker
+    Craft::$app->mutex->acquire(CraftEventStore::lockName('evt_inflight_1'), 0);
+    $signed = sign_webhook($event);
+    set_webhook_request($signed['raw'], $signed['signature']);
+    $res = $gw->processWebHook();
+    assert_eq(409, $res->statusCode);
+    assert_eq('in_progress', $res->data['status']);
+    assert_true(!(new CraftEventStore())->isCommitted('evt_inflight_1'));
+}
+
+// ── C4: Reverse Verification, Isolation, Cart Mutation & Invoice Replacement ──
+
+function test_c4_gateway_isolation_rejects_foreign_transactions(): void
+{
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $order = new Order();
+    $order->totalPrice = 20.00;
+
+    $foreignTx = new Transaction();
+    $foreignTx->gatewayId = 999; // Different gateway!
+    $foreignTx->hash = 'foreign_tx_hash';
+    $foreignTx->reference = 'inv_foreign_1';
+    $foreignTx->status = TransactionRecord::STATUS_REDIRECT;
+    $foreignTx->paymentAmount = 20.00;
+    $foreignTx->paymentCurrency = 'USD';
+    $foreignTx->setOrder($order);
+    $txService->add($foreignTx);
+
+    $transport = new MockTransport([]);
+    $gw = make_gateway($transport, id: 7);
+
+    // completePurchase rejects without making any HTTP call
+    $completeRes = $gw->completePurchase($foreignTx);
+    assert_true(!$completeRes->isSuccessful());
+    assert_eq('gateway_mismatch', $completeRes->getCode());
+    assert_eq(0, count($transport->requests()));
+
+    // refund rejects without making any HTTP call
+    $refundRes = $gw->refund($foreignTx);
+    assert_true(!$refundRes->isSuccessful());
+    assert_eq('gateway_mismatch', $refundRes->getCode());
+    assert_eq(0, count($transport->requests()));
+
+    // transactionSupportsRefund returns false
+    assert_true(!$gw->transactionSupportsRefund($foreignTx));
+
+    // processWebHook rejects with 403 and does not commit event_id
+    $event = [
+        'event_id' => 'evt_foreign_gw',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => [
+            'invoice_id' => 'inv_foreign_1',
+            'project_id' => 'prj_craft_1',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => ['external_id' => 'foreign_tx_hash', 'amount' => '20.00', 'currency' => 'USD'],
+        ],
+    ];
+    $signed = sign_webhook($event);
+    set_webhook_request($signed['raw'], $signed['signature']);
+    $whRes = $gw->processWebHook();
+    assert_eq(403, $whRes->statusCode);
+    assert_eq(0, count($transport->requests()));
+}
+
+function test_c4_reverse_verification_rejects_sandbox_live_and_project_mismatch(): void
+{
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $order = new Order();
+    $order->totalPrice = 40.00;
+
+    $tx = new Transaction();
+    $tx->gatewayId = 7;
+    $tx->hash = 'tx_env_1';
+    $tx->reference = 'inv_env_1';
+    $tx->status = TransactionRecord::STATUS_REDIRECT;
+    $tx->paymentAmount = 40.00;
+    $tx->paymentCurrency = 'USD';
+    $tx->setOrder($order);
+    $txService->add($tx);
+
+    // Production gateway receives a Sandbox (is_test: true) invoice -> MUST REJECT!
+    $sandboxInvoice = [
+        'invoice_id' => 'inv_env_1',
+        'project_id' => 'prj_craft_1',
+        'status' => 'paid',
+        'is_test' => true,
+        'order' => ['external_id' => 'tx_env_1', 'amount' => '40.00', 'currency' => 'USD'],
+    ];
+    $gwLive = make_gateway(new MockTransport([
+        json_response(200, $sandboxInvoice),
+        json_response(200, $sandboxInvoice),
+    ]), sandbox: false);
+
+    $resComplete = $gwLive->completePurchase($tx);
+    assert_true(!$resComplete->isSuccessful());
+    assert_eq('environment_mismatch', $resComplete->getCode());
+
+    $signed = sign_webhook([
+        'event_id' => 'evt_sandbox_into_live',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => $sandboxInvoice,
+    ]);
+    set_webhook_request($signed['raw'], $signed['signature']);
+    $resWh = $gwLive->processWebHook();
+    assert_eq(409, $resWh->statusCode);
+    assert_eq('environment_mismatch', $resWh->data['error']);
+    assert_true(!$txService->isTransactionSuccessful($tx));
+
+    // Wrong project_id -> rejected in completePurchase too
+    $wrongProjectInvoice = array_merge($sandboxInvoice, ['is_test' => false, 'project_id' => 'prj_OTHER']);
+    $gwLive2 = make_gateway(new MockTransport([json_response(200, $wrongProjectInvoice)]), sandbox: false);
+    $resProj = $gwLive2->completePurchase($tx);
+    assert_true(!$resProj->isSuccessful());
+    assert_eq('project_mismatch', $resProj->getCode());
+}
+
+function test_c4_cart_mutation_refuses_settlement_in_both_complete_purchase_and_webhook(): void
+{
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $order = new Order();
+    $order->currency = 'USD';
+    $order->paymentCurrency = 'USD';
+    // Buyer originally created a $10 invoice, then mutated the cart up to $100!
+    $order->totalPrice = 100.00;
+    $order->outstandingBalance = 100.00;
+
+    $tx = new Transaction();
+    $tx->gatewayId = 7;
+    $tx->hash = 'tx_cart_mut';
+    $tx->reference = 'inv_cart_mut';
+    $tx->status = TransactionRecord::STATUS_REDIRECT;
+    $tx->paymentAmount = 10.00; // stale transaction amount
+    $tx->paymentCurrency = 'USD';
+    $tx->setOrder($order);
+    $txService->add($tx);
+
+    $paidCheapInvoice = [
+        'invoice_id' => 'inv_cart_mut',
+        'project_id' => 'prj_craft_1',
+        'status' => 'paid',
+        'is_test' => true,
+        'order' => ['external_id' => 'tx_cart_mut', 'amount' => '10.00', 'currency' => 'USD'],
+    ];
+
+    $gw = make_gateway(new MockTransport([
+        json_response(200, $paidCheapInvoice),
+        json_response(200, $paidCheapInvoice),
+    ]));
+
+    // completePurchase MUST refuse!
+    $cpRes = $gw->completePurchase($tx);
+    assert_true(!$cpRes->isSuccessful());
+    assert_true(!$cpRes->isProcessing());
+    assert_eq('amount_mismatch', $cpRes->getCode());
+    assert_true(has_log('error', 'Manual review required'));
+
+    // Webhook MUST also refuse and NOT save STATUS_SUCCESS!
+    Craft::resetLogs();
+    $signed = sign_webhook([
+        'event_id' => 'evt_cart_mut_1',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => $paidCheapInvoice,
+    ]);
+    set_webhook_request($signed['raw'], $signed['signature']);
+    $whRes = $gw->processWebHook();
+    assert_eq(200, $whRes->statusCode);
+    assert_eq('amount_mismatch_manual_review', $whRes->data['status']);
+    assert_true(!$txService->isTransactionSuccessful($tx), 'Cart-mutated order MUST NOT be settled');
+    assert_true(has_log('error', 'Manual review required'));
+}
+
+function test_c4_purchase_cancels_prior_open_invoice_and_fails_closed_when_unclosable(): void
+{
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $order = new Order();
+    $order->id = 42;
+    $order->reference = 'ORD-42';
+    $order->currency = 'USD';
+    $order->paymentCurrency = 'USD';
+    $order->totalPrice = 75.00;
+
+    $prior = new Transaction();
+    $prior->gatewayId = 7;
+    $prior->hash = 'tx_old_42';
+    $prior->reference = 'inv_old_42';
+    $prior->status = TransactionRecord::STATUS_REDIRECT;
+    $prior->paymentAmount = 50.00;
+    $prior->paymentCurrency = 'USD';
+    $prior->setOrder($order);
+    $txService->add($prior);
+
+    $newTx = new Transaction();
+    $newTx->gatewayId = 7;
+    $newTx->hash = 'tx_new_42';
+    $newTx->paymentAmount = 75.00;
+    $newTx->paymentCurrency = 'USD';
+    $newTx->setOrder($order);
+
+    // Case 1: Prior invoice cancels cleanly -> new invoice created!
+    $transport = new MockTransport([
+        json_response(200, ['invoice_id' => 'inv_old_42', 'status' => 'cancelled']),
+        json_response(201, [
+            'invoice_id' => 'inv_new_42',
+            'status' => 'awaiting_client',
+            'payment_url' => 'https://checkout.paymos.io/i/inv_new_42',
+        ]),
+    ]);
+    $gw = make_gateway($transport);
+    $res = $gw->purchase($newTx, new OffsitePaymentForm());
+    assert_true($res->isRedirect());
+    assert_eq('inv_new_42', $res->getTransactionReference());
+    assert_eq(2, count($transport->requests()));
+    assert_true(str_ends_with($transport->requests()[0]['url'], '/v1/invoices/inv_old_42/cancel'));
+    $cancelBody = json_decode($transport->requests()[0]['body'], true, 512, JSON_THROW_ON_ERROR);
+    assert_eq('superseded_by_new_checkout', $cancelBody['reason']);
+
+    // Case 2: Prior invoice is confirming (409 on cancel + GET returns confirming) -> FAIL CLOSED, no new invoice!
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $prior2 = new Transaction();
+    $prior2->gatewayId = 7;
+    $prior2->hash = 'tx_old_43';
+    $prior2->reference = 'inv_old_43';
+    $prior2->status = TransactionRecord::STATUS_REDIRECT;
+    $prior2->paymentAmount = 50.00;
+    $prior2->paymentCurrency = 'USD';
+    $prior2->setOrder($order);
+    $txService->add($prior2);
+
+    $transport2 = new MockTransport([
+        json_response(409, [
+            'type' => 'about:blank',
+            'title' => 'Conflict',
+            'status' => 409,
+            'detail' => 'Invoice cannot be cancelled.',
+            'code' => 'invoice_cannot_be_cancelled',
+        ]),
+        json_response(200, ['invoice_id' => 'inv_old_43', 'status' => 'confirming']),
+    ]);
+    $gw2 = make_gateway($transport2);
+    $res2 = $gw2->purchase($newTx, new OffsitePaymentForm());
+    assert_true(!$res2->isRedirect() && !$res2->isSuccessful());
+    assert_eq('previous_invoice_open', $res2->getCode());
+    assert_eq(2, count($transport2->requests()), 'Must NOT call POST /v1/invoices when prior invoice is still open');
+}
+
+// ── C5: SSRF Pinning & Strict Checkout URL Validation ─────────────────────────
+
+function test_c5_ssrf_api_base_url_blocked_in_rules_and_runtime(): void
+{
+    reset_env();
+    $badUrls = [
+        'http://169.254.169.254',
+        'http://api.paymos.io',
+        'https://evil.example',
+        'https://api.paymos.io@evil.example',
+        'https://api.paymos.io:8443',
+        'https://api.paymos.io/v2',
+        'https://api.paymos.io?foo=bar',
+        'https://api.paymos.io#frag',
+    ];
+
+    foreach ($badUrls as $bad) {
+        assert_true(!PaymosMapper::isAllowedApiBaseUrl($bad), "Should reject baseUrl: {$bad}");
+
+        $transport = new MockTransport([]);
+        $gw = make_gateway($transport);
+        $gw->setApiBaseUrl($bad);
+        assert_true(!$gw->validate(), "Gateway::validate() must reject baseUrl: {$bad}");
+        assert_true($gw->getErrors('apiBaseUrl') !== []);
+
+        // Runtime defense-in-depth: purchase() must fail WITHOUT issuing any HTTP request
+        $tx = new Transaction();
+        $tx->gatewayId = 7;
+        $tx->hash = 'tx_ssrf';
+        $tx->paymentAmount = 10.00;
+        $tx->paymentCurrency = 'USD';
+        $res = $gw->purchase($tx, new OffsitePaymentForm());
+        assert_true(!$res->isRedirect() && !$res->isSuccessful());
+        assert_eq(0, count($transport->requests()), "Zero HTTP requests may leave for untrusted baseUrl {$bad}");
+    }
+
+    assert_true(PaymosMapper::isAllowedApiBaseUrl('https://api.paymos.io'));
+    assert_true(PaymosMapper::isAllowedApiBaseUrl('https://api.paymos.io:443'));
+    assert_true(PaymosMapper::isAllowedApiBaseUrl('https://api.paymos.io/'));
+}
+
+function test_c5_extract_checkout_url_strictly_pins_canonical_payment_url(): void
+{
+    assert_eq(
+        'https://checkout.paymos.io/i/inv_1',
+        PaymosMapper::extractCheckoutUrl(['payment_url' => 'https://checkout.paymos.io/i/inv_1'])
+    );
+    assert_eq(
+        'https://checkout.paymos.io:443/i/inv_1',
+        PaymosMapper::extractCheckoutUrl(['payment_url' => 'https://checkout.paymos.io:443/i/inv_1'])
+    );
+
+    // Retired checkout_url fallback is dropped
+    assert_eq(null, PaymosMapper::extractCheckoutUrl(['checkout_url' => 'https://checkout.paymos.io/i/inv_1']));
+
+    // Open redirect / smuggling vectors rejected
+    foreach ([
+        'http://checkout.paymos.io/i/inv_1',
+        'https://evil.example/i/inv_1',
+        'https://checkout.paymos.io.evil.example/i/inv_1',
+        'https://checkout.paymos.io@evil.example/i/inv_1',
+        'https://user:pass@checkout.paymos.io/i/inv_1',
+        'https://checkout.paymos.io:8443/i/inv_1',
+        ' https://checkout.paymos.io/i/inv_1',
+        "https://checkout.paymos.io/i/inv_1\r\nX-Injected: 1",
+        "https://checkout.paymos.io/i/inv_1\x00",
+        'javascript:alert(1)',
+    ] as $bad) {
+        assert_eq(null, PaymosMapper::extractCheckoutUrl(['payment_url' => $bad]), "Must reject payment_url: {$bad}");
     }
 }
 
-function test_map_invoice_outcomes(): void
-{
-    assert_eq('success', PaymosMapper::mapInvoiceOutcome('invoice.paid', 'paid'));
-    assert_eq('success', PaymosMapper::mapInvoiceOutcome('invoice.paid_over', 'paid_over'));
-    assert_eq('success', PaymosMapper::mapInvoiceOutcome(null, 'paid'));
-    assert_eq('processing', PaymosMapper::mapInvoiceOutcome('invoice.confirming', 'confirming'));
-    assert_eq('processing', PaymosMapper::mapInvoiceOutcome('invoice.awaiting_payment', 'awaiting_payment'));
-    assert_eq('processing', PaymosMapper::mapInvoiceOutcome(null, 'awaiting_client'));
-    assert_eq('failed', PaymosMapper::mapInvoiceOutcome('invoice.expired', 'expired'));
-    assert_eq('failed', PaymosMapper::mapInvoiceOutcome('invoice.cancelled', 'cancelled'));
-    assert_eq('failed', PaymosMapper::mapInvoiceOutcome('invoice.underpaid', 'underpaid'));
-    assert_eq('ignore', PaymosMapper::mapInvoiceOutcome('invoice.paid_late', 'expired'));
-}
+// ── C6: Refund Webhooks (withdrawal.*) & Unrelated Event Dispatch ─────────────
 
-function test_amount_guard_protects_against_mismatch(): void
+function test_c6_refund_webhooks_completed_failed_cancelled_rewound_and_isolation(): void
 {
-    $invoice = [
-        'id' => 'inv_1',
-        'amount' => '100.00',
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $order = new Order();
+    $order->totalPrice = 50.00;
+    $order->currency = 'USD';
+    $order->paymentCurrency = 'USD';
+
+    $purchaseTx = new Transaction();
+    $purchaseTx->gatewayId = 7;
+    $purchaseTx->hash = 'tx_buy_50';
+    $purchaseTx->reference = 'inv_buy_50';
+    $purchaseTx->type = TransactionRecord::TYPE_PURCHASE;
+    $purchaseTx->status = TransactionRecord::STATUS_SUCCESS;
+    $purchaseTx->amount = 50.00;
+    $purchaseTx->paymentAmount = 50.00;
+    $purchaseTx->currency = 'USD';
+    $purchaseTx->paymentCurrency = 'USD';
+    $purchaseTx->setOrder($order);
+    $txService->add($purchaseTx);
+
+    $refundTx = $txService->createTransaction(null, $purchaseTx, TransactionRecord::TYPE_REFUND);
+    $refundTx->status = TransactionRecord::STATUS_PROCESSING;
+    $refundTx->reference = 'wdr_ref_50';
+    $txService->add($refundTx);
+
+    assert_eq(50.0, $txService->refundableAmountForTransaction($purchaseTx));
+
+    $liveRefund = [
+        'withdrawal_id' => 'wdr_ref_50',
+        'invoice_id' => 'inv_buy_50',
+        'mode' => 'full',
+        'external_order_id' => 'craft_refund_tx_buy_50',
+        'status' => 'completed',
+        'is_test' => true,
+        'amount' => '50.00',
         'currency' => 'USDT',
-        'order' => ['amount' => '100.00', 'currency' => 'USDT', 'external_id' => 'hash_1'],
+        'network' => 'TRC20',
+        'first_sender' => 'TN3W4H6rK2ce4vX9YnFQHwKENnHjoxb3m9',
+        'destination_address' => 'TN3W4H6rK2ce4vX9YnFQHwKENnHjoxb3m9',
+        'type' => 'refund',
+        'project_id' => 'prj_craft_1',
     ];
-    assert_true(PaymosMapper::isInvoiceSafeForTransaction($invoice, '100', 'USDT'));
-    assert_true(!PaymosMapper::isInvoiceSafeForTransaction($invoice, '100.01', 'USDT'));
-    assert_true(!PaymosMapper::isInvoiceSafeForTransaction($invoice, '100', 'USDC'));
+    $liveInvoice = [
+        'invoice_id' => 'inv_buy_50',
+        'project_id' => 'prj_craft_1',
+        'status' => 'paid',
+        'is_test' => true,
+        'order' => ['external_id' => 'tx_buy_50', 'amount' => '50.00', 'currency' => 'USD'],
+    ];
+
+    $transport = new MockTransport([
+        json_response(200, $liveRefund),
+        json_response(200, $liveInvoice),
+    ]);
+    $gw = make_gateway($transport);
+
+    $signed = sign_webhook([
+        'event_id' => 'evt_ref_done_1',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => $liveRefund,
+    ]);
+    set_webhook_request($signed['raw'], $signed['signature']);
+    $res = $gw->processWebHook();
+    assert_eq(200, $res->statusCode);
+    assert_eq('refund_completed', $res->data['outcome']);
+    assert_eq(TransactionRecord::STATUS_SUCCESS, $purchaseTx->status, 'Purchase tx must remain untouched');
+    assert_eq(0.0, $txService->refundableAmountForTransaction($purchaseTx), 'Craft refundableAmountForTransaction must drop to 0');
+    assert_true(!$gw->transactionSupportsRefund($purchaseTx));
+
+    // Rewound refund -> records STATUS_FAILED audit child and logs Craft::error
+    $rewoundRefund = array_merge($liveRefund, ['status' => 'signed']);
+    $gwRewind = make_gateway(new MockTransport([
+        json_response(200, $rewoundRefund),
+        json_response(200, $liveInvoice),
+    ]));
+    Craft::resetLogs();
+    $signedRewind = sign_webhook([
+        'event_id' => 'evt_ref_rewind_1',
+        'event_type' => 'withdrawal.completion_rewound',
+        'version' => 1,
+        'occurred_at' => 1700000010,
+        'data' => $rewoundRefund,
+    ]);
+    set_webhook_request($signedRewind['raw'], $signedRewind['signature']);
+    $resRewind = $gwRewind->processWebHook();
+    assert_eq(200, $resRewind->statusCode);
+    assert_eq('refund_failed', $resRewind->data['outcome']);
+    assert_true(has_log('error', 'rewound'));
+
+    // Cancelled refund on a separate order marks STATUS_FAILED
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $p2 = new Transaction();
+    $p2->gatewayId = 7;
+    $p2->hash = 'tx_buy_60';
+    $p2->reference = 'inv_buy_60';
+    $p2->type = TransactionRecord::TYPE_PURCHASE;
+    $p2->status = TransactionRecord::STATUS_SUCCESS;
+    $p2->amount = 60.00;
+    $p2->paymentAmount = 60.00;
+    $p2->setOrder($order);
+    $txService->add($p2);
+    $r2 = $txService->createTransaction(null, $p2, TransactionRecord::TYPE_REFUND);
+    $r2->status = TransactionRecord::STATUS_PROCESSING;
+    $r2->reference = 'wdr_ref_60';
+    $txService->add($r2);
+
+    $cancelledRefund = array_merge($liveRefund, [
+        'withdrawal_id' => 'wdr_ref_60',
+        'invoice_id' => 'inv_buy_60',
+        'external_order_id' => 'craft_refund_tx_buy_60',
+        'status' => 'cancelled',
+    ]);
+    $inv60 = array_merge($liveInvoice, ['invoice_id' => 'inv_buy_60', 'order' => ['external_id' => 'tx_buy_60', 'amount' => '60.00', 'currency' => 'USD']]);
+    $gwCancel = make_gateway(new MockTransport([
+        json_response(200, $cancelledRefund),
+        json_response(200, $inv60),
+    ]));
+    $signedCancel = sign_webhook([
+        'event_id' => 'evt_ref_cancel_60',
+        'event_type' => 'withdrawal.cancelled',
+        'version' => 1,
+        'occurred_at' => 1700000020,
+        'data' => $cancelledRefund,
+    ]);
+    set_webhook_request($signedCancel['raw'], $signedCancel['signature']);
+    $resCancel = $gwCancel->processWebHook();
+    assert_eq(200, $resCancel->statusCode);
+    assert_eq('refund_failed', $resCancel->data['outcome']);
+    assert_eq(60.0, $txService->refundableAmountForTransaction($p2));
+    assert_true($gwCancel->transactionSupportsRefund($p2), 'After clean cancelled refund, merchant can retry refund');
 }
 
-function test_extract_checkout_url_requires_https(): void
+function test_c6_non_refund_withdrawals_and_payment_channels_ignored(): void
 {
-    assert_eq(
-        'https://checkout.paymos.io/inv_1',
-        PaymosMapper::extractCheckoutUrl(['checkout_url' => 'https://checkout.paymos.io/inv_1'])
-    );
-    assert_eq(null, PaymosMapper::extractCheckoutUrl(['checkout_url' => 'http://insecure.example/inv_1']));
-    assert_eq(null, PaymosMapper::extractCheckoutUrl([]));
+    reset_env();
+    $transport = new MockTransport([]);
+    $gw = make_gateway($transport);
+
+    foreach ([
+        [
+            'event_id' => 'evt_payout_1',
+            'event_type' => 'withdrawal.completed',
+            'version' => 1,
+            'occurred_at' => 1700000000,
+            'data' => ['withdrawal_id' => 'wdr_payout_1', 'status' => 'completed', 'amount' => '100.00', 'currency' => 'USDT'],
+        ],
+        [
+            'event_id' => 'evt_pcd_1',
+            'event_type' => 'payment_channel.deposit.confirmed',
+            'version' => 1,
+            'occurred_at' => 1700000000,
+            'data' => ['id' => 'pcd_1', 'status' => 'confirmed', 'gross' => '10.00', 'currency' => 'USDT'],
+        ],
+    ] as $evt) {
+        $signed = sign_webhook($evt);
+        set_webhook_request($signed['raw'], $signed['signature']);
+        $res = $gw->processWebHook();
+        assert_eq(200, $res->statusCode);
+        assert_eq('ignored', $res->data['outcome']);
+    }
+    assert_eq(0, count($transport->requests()));
 }
 
-function test_paymos_response_states(): void
+// ── H1 & H2: Free $0 Items, Multi-Currency products[] & Decimal Precision ─────
+
+function test_h1_free_zero_line_item_and_multicurrency_products_omission(): void
 {
-    $redir = PaymosResponse::redirectTo('https://checkout.paymos.io/inv_9', 'inv_9', ['id' => 'inv_9']);
-    assert_true($redir->isRedirect());
-    assert_true(!$redir->isSuccessful());
-    assert_eq('GET', $redir->getRedirectMethod());
-    assert_eq('https://checkout.paymos.io/inv_9', $redir->getRedirectUrl());
-    assert_eq('inv_9', $redir->getTransactionReference());
+    reset_env();
 
-    $ok = PaymosResponse::success('inv_9', ['status' => 'paid']);
-    assert_true($ok->isSuccessful());
-    assert_true(!$ok->isRedirect());
+    // Free $0 item in matching currency -> included with unit_amount = "0"
+    $order = new Order();
+    $order->id = 10;
+    $order->currency = 'USD';
+    $order->paymentCurrency = 'USD';
+    $order->totalPrice = 20.00;
+    $order->lineItems = [
+        new LineItem('Main Item', 1, '20.00'),
+        new LineItem('Free Bonus Sticker', 1, 0),
+    ];
 
-    $proc = PaymosResponse::processing('inv_9', ['status' => 'confirming']);
-    assert_true($proc->isProcessing());
+    $tx = new Transaction();
+    $tx->gatewayId = 7;
+    $tx->hash = 'tx_free_item';
+    $tx->paymentAmount = '20.00';
+    $tx->paymentCurrency = 'USD';
+    $tx->setOrder($order);
 
-    $err = PaymosResponse::error('Expired', 'inv_9');
-    assert_true(!$err->isSuccessful() && !$err->isProcessing() && !$err->isRedirect());
+    $transport = new MockTransport([
+        json_response(201, ['invoice_id' => 'inv_free', 'status' => 'awaiting_client', 'payment_url' => 'https://checkout.paymos.io/i/inv_free']),
+        json_response(201, ['invoice_id' => 'inv_fx', 'status' => 'awaiting_client', 'payment_url' => 'https://checkout.paymos.io/i/inv_fx']),
+    ]);
+    $gw = make_gateway($transport);
+    $res = $gw->purchase($tx, new OffsitePaymentForm());
+    assert_true($res->isRedirect());
+    $sent1 = json_decode($transport->requests()[0]['body'], true, 512, JSON_THROW_ON_ERROR);
+    assert_eq(2, count($sent1['products']));
+    assert_eq('0', $sent1['products'][1]['unit_amount']);
+
+    // Multi-currency order (order in EUR, payment in USD) -> products[] MUST be omitted!
+    $fxOrder = new Order();
+    $fxOrder->id = 11;
+    $fxOrder->currency = 'EUR';
+    $fxOrder->paymentCurrency = 'USD';
+    $fxOrder->totalPrice = 20.00;
+    $fxOrder->lineItems = [new LineItem('Euro Item', 1, '20.00')];
+
+    $fxTx = new Transaction();
+    $fxTx->gatewayId = 7;
+    $fxTx->hash = 'tx_fx_item';
+    $fxTx->paymentAmount = '22.00';
+    $fxTx->paymentCurrency = 'USD';
+    $fxTx->setOrder($fxOrder);
+
+    $res2 = $gw->purchase($fxTx, new OffsitePaymentForm());
+    assert_true($res2->isRedirect());
+    $sent2 = json_decode($transport->requests()[1]['body'], true, 512, JSON_THROW_ON_ERROR);
+    assert_true(!array_key_exists('products', $sent2), 'Multi-currency order must omit products[]');
 }
 
-function test_webhook_verifier_integration_with_php_sdk(): void
+function test_h2_decimal_precision_kwd_bhd_omr_jpy_and_xaut(): void
 {
-    $secret = 'whsec_test_craft_commerce_key';
-    $body = json_encode([
-        'event_id' => 'evt_1',
+    assert_eq('12.345', PaymosMapper::buildInvoicePayload('prj_1', 12.345, 'KWD', 'ord_kwd')['amount']);
+    assert_eq('5.125', PaymosMapper::buildInvoicePayload('prj_1', '5.125', 'BHD', 'ord_bhd')['amount']);
+    assert_eq('0.755', PaymosMapper::buildInvoicePayload('prj_1', 0.755, 'OMR', 'ord_omr')['amount']);
+    assert_eq('1500', PaymosMapper::buildInvoicePayload('prj_1', 1500.0, 'JPY', 'ord_jpy')['amount']);
+    assert_eq('0.004', PaymosMapper::buildInvoicePayload('prj_1', 0.004, 'XAUT', 'ord_xaut1')['amount']);
+    assert_eq('0.000125', PaymosMapper::buildInvoicePayload('prj_1', 0.000125, 'XAUT', 'ord_xaut2')['amount']);
+    assert_eq('0.000001', PaymosMapper::buildInvoicePayload('prj_1', 0.000001, 'XAUT', 'ord_xaut3')['amount']);
+    assert_eq('0', PaymosMapper::formatNonNegativeDecimalAmount('0.00', 2));
+    assert_eq('0', PaymosMapper::formatNonNegativeDecimalAmount(0, 2));
+}
+
+// ── H3: Deterministic Refund Key & Concurrent Refund Guard ────────────────────
+
+function test_h3_deterministic_refund_key_and_concurrent_guard(): void
+{
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $parent = new Transaction();
+    $parent->gatewayId = 7;
+    $parent->hash = 'parent_hash_777';
+    $parent->reference = 'inv_777';
+    $parent->type = TransactionRecord::TYPE_PURCHASE;
+    $parent->status = TransactionRecord::STATUS_SUCCESS;
+    $parent->paymentAmount = 30.00;
+    $parent->paymentCurrency = 'USD';
+    $txService->add($parent);
+
+    // Two retries with different child refund hashes -> SAME external_order_id!
+    $child1 = $txService->createTransaction(null, $parent, TransactionRecord::TYPE_REFUND);
+    $child1->hash = 'attempt_hash_1';
+    $child2 = $txService->createTransaction(null, $parent, TransactionRecord::TYPE_REFUND);
+    $child2->hash = 'attempt_hash_2';
+
+    $transport = new MockTransport([
+        json_response(201, ['withdrawal_id' => 'wdr_777', 'status' => 'created']),
+        json_response(200, ['withdrawal_id' => 'wdr_777', 'status' => 'created']),
+    ]);
+    $gw = make_gateway($transport);
+
+    $r1 = $gw->refund($child1);
+    assert_true($r1->isProcessing());
+    assert_eq('wdr_777', $r1->getTransactionReference());
+
+    $r2 = $gw->refund($child2);
+    assert_true($r2->isProcessing());
+
+    $b1 = json_decode($transport->requests()[0]['body'], true, 512, JSON_THROW_ON_ERROR);
+    $b2 = json_decode($transport->requests()[1]['body'], true, 512, JSON_THROW_ON_ERROR);
+    assert_eq('craft_refund_parent_hash_777', $b1['external_order_id']);
+    assert_eq($b1['external_order_id'], $b2['external_order_id']);
+    assert_true(strlen($b1['external_order_id']) <= 200);
+
+    // Once saved as STATUS_PROCESSING, transactionSupportsRefund() blocks concurrent refunds!
+    $child1->status = TransactionRecord::STATUS_PROCESSING;
+    $child1->reference = 'wdr_777';
+    $txService->add($child1);
+    assert_true(!$gw->transactionSupportsRefund($parent));
+    $blocked = $gw->refund($child2);
+    assert_true(!$blocked->isSuccessful() && !$blocked->isProcessing());
+    assert_eq('refund_already_exists', $blocked->getCode());
+}
+
+// ── H4: Unmatched Webhook 409 & saveTransaction Failure 500 ───────────────────
+
+function test_h4_unmatched_webhook_returns_409_and_save_failure_returns_500(): void
+{
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $gw = make_gateway();
+
+    // Unmatched invoice webhook -> 409 (and NOT committed so retry succeeds!)
+    $event = [
+        'event_id' => 'evt_race_409',
         'event_type' => 'invoice.paid',
         'version' => 1,
-        'occurred_at' => 1765000000,
-        'data' => ['id' => 'inv_42', 'status' => 'paid'],
-    ], JSON_THROW_ON_ERROR);
-    $ts = 1765000010;
-    $sig = hash_hmac('sha256', "{$ts}.{$body}", $secret);
-    $header = "t={$ts},v1=0000000000000000000000000000000000000000000000000000000000000000,v1={$sig}";
+        'occurred_at' => 1700000000,
+        'data' => [
+            'invoice_id' => 'inv_race_1',
+            'project_id' => 'prj_craft_1',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => ['external_id' => 'tx_race_1', 'amount' => '15.00', 'currency' => 'USD'],
+        ],
+    ];
+    $signed = sign_webhook($event);
+    set_webhook_request($signed['raw'], $signed['signature']);
+    $res409 = $gw->processWebHook();
+    assert_eq(409, $res409->statusCode);
+    assert_true(!(new CraftEventStore())->isCommitted('evt_race_409'));
 
-    $verifier = new WebhookVerifier($secret, 300);
-    $decoded = $verifier->decodeVerifiedPayload($header, $body, $ts + 5);
-    assert_eq('invoice.paid', $decoded['event_type']);
-    assert_eq('inv_42', $decoded['data']['id']);
+    // Now the redirect transaction commits; simulate DB save failure -> 500 & NOT committed!
+    $order = new Order();
+    $order->totalPrice = 15.00;
+    $tx = new Transaction();
+    $tx->gatewayId = 7;
+    $tx->hash = 'tx_race_1';
+    $tx->reference = 'inv_race_1';
+    $tx->status = TransactionRecord::STATUS_REDIRECT;
+    $tx->paymentAmount = 15.00;
+    $tx->paymentCurrency = 'USD';
+    $tx->setOrder($order);
+    $txService->add($tx);
+    $txService->failNextSave = true;
+
+    $gw2 = make_gateway(new MockTransport([
+        json_response(200, $event['data']),
+        json_response(200, $event['data']),
+    ]));
+    set_webhook_request($signed['raw'], $signed['signature']);
+    $res500 = $gw2->processWebHook();
+    assert_eq(500, $res500->statusCode);
+    assert_true(has_log('error', 'Failed to save'));
+    assert_true(!(new CraftEventStore())->isCommitted('evt_race_409'));
+
+    // Retry after DB recovers -> succeeds 200 and commits!
+    set_webhook_request($signed['raw'], $signed['signature']);
+    $res200 = $gw2->processWebHook();
+    assert_eq(200, $res200->statusCode);
+    assert_true($txService->isTransactionSuccessful($tx));
+    assert_true((new CraftEventStore())->isCommitted('evt_race_409'));
 }
 
-function test_craft_plugin_store_manifest_and_assets(): void
+// ── H5: Settings Validation Rules ─────────────────────────────────────────────
+
+function test_h5_settings_validation_rules(): void
 {
+    reset_env();
+
+    // Valid sandbox config
+    $valid = make_gateway();
+    assert_true($valid->validate(), 'Valid sandbox gateway must pass validation');
+
+    // Payout rk_* key rejected
+    $payoutKey = make_gateway();
+    $payoutKey->setApiKey('rk_live_payout123');
+    assert_true(!$payoutKey->validate());
+    assert_true($payoutKey->getErrors('apiKey') !== []);
+
+    // Mismatched pk_test_ + sk_live_ rejected
+    $mismatch = make_gateway();
+    $mismatch->setApiKey('pk_test_abc');
+    $mismatch->setApiSecret('sk_live_xyz');
+    assert_true(!$mismatch->validate());
+    assert_true($mismatch->getErrors('apiSecret') !== []);
+
+    // UUID projectId rejected (must be prj_*)
+    $uuidProj = make_gateway();
+    $uuidProj->setProjectId('550e8400-e29b-41d4-a716-446655440000');
+    assert_true(!$uuidProj->validate());
+    assert_true($uuidProj->getErrors('projectId') !== []);
+
+    // Invalid webhookSecret prefix rejected
+    $badWh = make_gateway();
+    $badWh->setWebhookSecret('secret_without_prefix');
+    assert_true(!$badWh->validate());
+    assert_true($badWh->getErrors('webhookSecret') !== []);
+
+    // Invalid defaultNetwork rejected
+    $badNet = make_gateway();
+    $badNet->setDefaultNetwork('DOGECOIN');
+    assert_true(!$badNet->validate());
+    assert_true($badNet->getErrors('defaultNetwork') !== []);
+}
+
+// ── H6: Safe Exception Handling ───────────────────────────────────────────────
+
+function test_h6_exceptions_return_safe_failure_with_canonical_code(): void
+{
+    reset_env();
+    $tx = new Transaction();
+    $tx->gatewayId = 7;
+    $tx->hash = 'tx_err_1';
+    $tx->reference = 'inv_err_1';
+    $tx->paymentAmount = 10.00;
+    $tx->paymentCurrency = 'USD';
+
+    $apiErrResp = json_response(429, [
+        'type' => 'about:blank',
+        'title' => 'Too Many Requests',
+        'status' => 429,
+        'detail' => 'Internal rate bucket detail should stay in logs.',
+        'code' => 'rate_limit_exceeded',
+    ]);
+    $gw = make_gateway(new MockTransport([$apiErrResp, $apiErrResp, $apiErrResp]));
+
+    $r1 = $gw->purchase($tx, new OffsitePaymentForm());
+    assert_true(!$r1->isSuccessful() && !$r1->isRedirect());
+    assert_eq('rate_limit_exceeded', $r1->getCode());
+    assert_true(!str_contains($r1->getMessage(), 'Internal rate bucket'));
+
+    $r2 = $gw->completePurchase($tx);
+    assert_true(!$r2->isSuccessful() && !$r2->isProcessing());
+    assert_eq('rate_limit_exceeded', $r2->getCode());
+    assert_true(!str_contains($r2->getMessage(), 'Internal rate bucket'));
+
+    $r3 = $gw->refund($tx);
+    assert_true(!$r3->isSuccessful() && !$r3->isProcessing());
+    assert_eq('rate_limit_exceeded', $r3->getCode());
+    assert_true(!str_contains($r3->getMessage(), 'Internal rate bucket'));
+
+    // Generic Throwable (transport crash) also caught cleanly
+    $throwingTransport = new class implements TransportInterface {
+        public function request($method, $url, array $headers, $body, $timeoutSeconds)
+        {
+            throw new \RuntimeException('Sensitive socket trace 10.0.0.5');
+        }
+    };
+    $gwCrash = make_gateway($throwingTransport);
+    $r4 = $gwCrash->completePurchase($tx);
+    assert_eq('gateway_error', $r4->getCode());
+    assert_true(!str_contains($r4->getMessage(), '10.0.0.5'));
+    assert_true(has_log('error', '10.0.0.5'));
+}
+
+// ── M1, M2, M4, L1, L2 ────────────────────────────────────────────────────────
+
+function test_m1_parse_env_bool_and_null_safe_under_strict_types(): void
+{
+    reset_env();
+    App::$env = [
+        'PAYMOS_API_KEY' => false,
+        'PAYMOS_API_SECRET' => true,
+        'PAYMOS_PROJECT_ID' => null,
+        'PAYMOS_WEBHOOK_SECRET' => false,
+        'PAYMOS_NETWORK' => false,
+        'PAYMOS_BASE_URL' => true,
+    ];
+
+    $gw = new Gateway();
+    $gw->setApiKey('$PAYMOS_API_KEY');
+    $gw->setApiSecret('$PAYMOS_API_SECRET');
+    $gw->setProjectId('$PAYMOS_PROJECT_ID');
+    $gw->setWebhookSecret('$PAYMOS_WEBHOOK_SECRET');
+    $gw->setDefaultNetwork('$PAYMOS_NETWORK');
+    $gw->setApiBaseUrl('$PAYMOS_BASE_URL');
+
+    assert_eq(null, $gw->getApiKey());
+    assert_eq(null, $gw->getApiSecret());
+    assert_eq(null, $gw->getProjectId());
+    assert_eq(null, $gw->getWebhookSecret());
+    assert_eq(null, $gw->getDefaultNetwork());
+    assert_eq('https://api.paymos.io', $gw->getApiBaseUrl());
+}
+
+function test_m2_webhook_status_codes_and_canonical_fields_only(): void
+{
+    reset_env();
+    $gw = make_gateway();
+
+    // 413 on > 1 MiB body (even with missing signature!)
+    set_webhook_request(str_repeat('x', Gateway::MAX_WEBHOOK_BODY_BYTES + 1), '');
+    assert_eq(413, $gw->processWebHook()->statusCode);
+
+    // 401 on missing signature
+    set_webhook_request('{}', '');
+    assert_eq(401, $gw->processWebHook()->statusCode);
+
+    // 401 on invalid signature
+    set_webhook_request('{}', 't=1700000000,v1=0000000000000000000000000000000000000000000000000000000000000000');
+    assert_eq(401, $gw->processWebHook()->statusCode);
+
+    // 401 on timestamp skew (> 300s)
+    $skewed = sign_webhook(['event_id' => 'evt_skew', 'event_type' => 'invoice.paid', 'version' => 1, 'occurred_at' => 1700000000, 'data' => []], 'whsec_test_secret', 1699999000);
+    set_webhook_request($skewed['raw'], $skewed['signature']);
+    assert_eq(401, $gw->processWebHook()->statusCode);
+
+    // 400 on valid signature over invalid JSON / JSON list
+    $badJson = 'not-json';
+    $sigBadJson = 't=1700000000,v1=' . hash_hmac('sha256', "1700000000.{$badJson}", 'whsec_test_secret');
+    set_webhook_request($badJson, $sigBadJson);
+    assert_eq(400, $gw->processWebHook()->statusCode);
+
+    $listJson = '["not","an","object"]';
+    $sigList = 't=1700000000,v1=' . hash_hmac('sha256', "1700000000.{$listJson}", 'whsec_test_secret');
+    set_webhook_request($listJson, $sigList);
+    assert_eq(400, $gw->processWebHook()->statusCode);
+
+    // 400 when invoice webhook only sends non-canonical data.id / top-level external_order_id
+    $legacyOnly = sign_webhook([
+        'event_id' => 'evt_legacy_fields',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => ['id' => 'inv_old', 'external_order_id' => 'tx_old', 'status' => 'paid'],
+    ]);
+    set_webhook_request($legacyOnly['raw'], $legacyOnly['signature']);
+    assert_eq(400, $gw->processWebHook()->statusCode);
+
+    // 500 when webhook secret is not configured
+    $gwNoSecret = make_gateway(webhookSecret: '');
+    set_webhook_request('{}', 't=1700000000,v1=abc');
+    assert_eq(500, $gwNoSecret->processWebHook()->statusCode);
+}
+
+function test_m4_purchase_never_sends_email_as_client_id(): void
+{
+    reset_env();
+    $order = new Order();
+    $order->id = 88;
+    $order->reference = 'ORD-88';
+    $order->email = 'private-buyer@example.com';
+    $order->currency = 'USD';
+    $order->paymentCurrency = 'USD';
+    $order->totalPrice = 10.00;
+
+    $tx = new Transaction();
+    $tx->gatewayId = 7;
+    $tx->hash = 'tx_m4';
+    $tx->paymentAmount = '10.00';
+    $tx->paymentCurrency = 'USD';
+    $tx->setOrder($order);
+
+    $transport = new MockTransport([
+        json_response(201, ['invoice_id' => 'inv_m4', 'status' => 'awaiting_client', 'payment_url' => 'https://checkout.paymos.io/i/inv_m4']),
+    ]);
+    $res = make_gateway($transport)->purchase($tx, new OffsitePaymentForm());
+    assert_true($res->isRedirect());
+    $sent = json_decode($transport->requests()[0]['body'], true, 512, JSON_THROW_ON_ERROR);
+    assert_eq('ORD-88', $sent['client_id']);
+    assert_true(!str_contains((string) $transport->requests()[0]['body'], 'private-buyer@example.com'));
+
+    // Markup/NUL sanitization and UTF-16 <= 200 limit
+    $sanitized = PaymosMapper::sanitizeClientId("<b>ref\x00123</b>");
+    assert_eq('ref123', $sanitized);
+    $astral = PaymosMapper::sanitizeClientId(str_repeat("\u{1F680}", 120));
+    assert_true($astral !== null && strlen($astral) === 400, '100 astral chars = 200 UTF-16 units = 400 UTF-8 bytes');
+}
+
+function test_l1_l2_capabilities_templates_plugin_and_manifest(): void
+{
+    reset_env();
+    $gw = make_gateway();
+    assert_true(!$gw->supportsPartialPayment(), 'supportsPartialPayment must be false');
+    assert_true(!$gw->cpPaymentsEnabled(), 'cpPaymentsEnabled must be false');
+    assert_true(!$gw->supportsPartialRefund(), 'supportsPartialRefund must be false');
+
+    // Plugin::init registers Gateway::class on Gateways::EVENT_REGISTER_GATEWAY_TYPES
+    $plugin = new Plugin();
+    $plugin->init();
+    $evt = new RegisterComponentTypesEvent();
+    Event::trigger(Gateways::class, Gateways::EVENT_REGISTER_GATEWAY_TYPES, $evt);
+    assert_true(in_array(Gateway::class, $evt->types, true), 'Plugin must register Gateway::class');
+
+    // Template checks (L1, L2, H5, C5)
     $root = dirname(__DIR__);
+    $twig = (string) file_get_contents($root . '/src/templates/gatewaySettings.twig');
+    assert_true(!str_contains($twig, 'webhookUrl'), 'Duplicate Webhook URL field must be removed');
+    assert_true(!str_contains($twig, 'apiBaseUrl'), 'Arbitrary apiBaseUrl field must be removed');
+    assert_true(str_contains($twig, 'gateway.getApiKey(false)'));
+    assert_true(str_contains($twig, 'gateway.getApiSecret(false)'));
+    assert_true(str_contains($twig, 'gateway.getProjectId(false)'));
+    assert_true(str_contains($twig, 'gateway.getWebhookSecret(false)'));
+    assert_true(str_contains($twig, 'gateway.getDefaultNetwork(false)'));
+    assert_true(str_contains($twig, 'prj_...'));
+    assert_true(!str_contains($twig, 'UUID'));
+
+    // Manifest, CHANGELOG 1.1.0, SVG icon, LICENSE
     $composer = json_decode((string) file_get_contents($root . '/composer.json'), true, 512, JSON_THROW_ON_ERROR);
     assert_eq('paymos/craft-commerce', $composer['name']);
     assert_eq('craft-plugin', $composer['type']);
@@ -204,20 +1439,390 @@ function test_craft_plugin_store_manifest_and_assets(): void
     assert_eq('https://paymos.io/docs/overview', $composer['extra']['documentationUrl']);
     assert_eq('paymos-commerce', $composer['extra']['handle']);
     assert_eq('Paymos\\CraftCommerce\\Plugin', $composer['extra']['class']);
-    assert_true(isset($composer['require']['craftcms/cms']));
-    assert_true(isset($composer['require']['craftcms/commerce']));
-    assert_true(isset($composer['require']['paymos/php-sdk']));
 
+    $changelog = (string) file_get_contents($root . '/CHANGELOG.md');
+    assert_true(str_contains($changelog, '## 1.1.0 - 2026-12-08'));
     $svg = (string) file_get_contents($root . '/src/icon.svg');
-    assert_true(str_contains($svg, '<svg') && str_contains($svg, 'viewBox='), 'src/icon.svg must be valid SVG');
-    assert_true(is_file($root . '/CHANGELOG.md'), 'CHANGELOG.md required by Craft Plugin Store');
-    assert_true(is_file($root . '/LICENSE.md'), 'LICENSE.md required by Craft Plugin Store');
+    assert_true(str_contains($svg, '<svg') && str_contains($svg, 'viewBox='));
+    assert_true(is_file($root . '/LICENSE.md'));
+
+    // PaymosResponse states including failure() alias
+    $fail = PaymosResponse::failure('Safe msg', 'inv_1', [], 'err_code');
+    assert_true(!$fail->isSuccessful() && !$fail->isProcessing() && !$fail->isRedirect());
+    assert_eq('err_code', $fail->getCode());
 }
 
-function test_refund_external_order_id_sanitization(): void
+// ── Re-Audit Regression Tests (HIGH-1, HIGH-2, HIGH-3, MEDIUM-1, LOW-1) ──────
+
+function test_reaudit_high1_overpayment_refund_and_cross_withdrawal_no_misbinding(): void
 {
-    $id = PaymosMapper::buildRefundExternalOrderId('abc/123:xyz');
-    assert_eq('craft-refund-abc123xyz', $id);
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $order = new Order();
+    $order->id = 501;
+    $order->totalPrice = 100.00;
+    $order->currency = 'USD';
+    $order->paymentCurrency = 'USD';
+
+    $purchaseTx = new Transaction();
+    $purchaseTx->gatewayId = 7;
+    $purchaseTx->hash = 'tx_overpay_100';
+    $purchaseTx->reference = 'inv_overpay_100';
+    $purchaseTx->type = TransactionRecord::TYPE_PURCHASE;
+    $purchaseTx->status = TransactionRecord::STATUS_SUCCESS;
+    $purchaseTx->amount = 100.00;
+    $purchaseTx->paymentAmount = 100.00;
+    $purchaseTx->currency = 'USD';
+    $purchaseTx->paymentCurrency = 'USD';
+    $purchaseTx->setOrder($order);
+    $txService->add($purchaseTx);
+
+    // An in-flight full refund already bound to wdr_full_1
+    $inFlightFull = $txService->createTransaction(null, $purchaseTx, TransactionRecord::TYPE_REFUND);
+    $inFlightFull->status = TransactionRecord::STATUS_PROCESSING;
+    $inFlightFull->reference = 'wdr_full_1';
+    $txService->add($inFlightFull);
+
+    $liveInvoice = [
+        'invoice_id' => 'inv_overpay_100',
+        'project_id' => 'prj_craft_1',
+        'status' => 'paid_over',
+        'is_test' => true,
+        'order' => ['external_id' => 'tx_overpay_100', 'amount' => '100.00', 'currency' => 'USD'],
+    ];
+
+    // (a) Overpayment refund webhook on same invoice -> ignored cleanly, never misbinds wdr_full_1, order stays paid!
+    $overpaymentRefund = [
+        'withdrawal_id' => 'wdr_overpay_1',
+        'invoice_id' => 'inv_overpay_100',
+        'mode' => 'overpayment',
+        'external_order_id' => 'dash-overpay-1',
+        'status' => 'completed',
+        'is_test' => true,
+        'amount' => '5.00',
+        'currency' => 'USDT',
+        'network' => 'TRC20',
+        'first_sender' => 'TN3W4H6rK2ce4vX9YnFQHwKENnHjoxb3m9',
+        'destination_address' => 'TN3W4H6rK2ce4vX9YnFQHwKENnHjoxb3m9',
+        'type' => 'refund',
+        'project_id' => 'prj_craft_1',
+    ];
+    $gw1 = make_gateway(new MockTransport([
+        json_response(200, $overpaymentRefund),
+        json_response(200, $liveInvoice),
+    ]));
+    $signedOverpay = sign_webhook([
+        'event_id' => 'evt_overpay_1',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => $overpaymentRefund,
+    ]);
+    set_webhook_request($signedOverpay['raw'], $signedOverpay['signature']);
+    $resOverpay = $gw1->processWebHook();
+    assert_eq(200, $resOverpay->statusCode);
+    assert_eq('ignored_overpayment_refund', $resOverpay->data['outcome']);
+    assert_eq(100.0, $txService->refundableAmountForTransaction($purchaseTx), 'Overpayment refund must NOT mark Craft order refunded');
+    assert_eq(1, count($txService->getChildrenByTransactionId((int) $purchaseTx->id)), 'No new Craft TYPE_REFUND child may be created');
+
+    // (b) A different full-mode withdrawal_id (wdr_full_other) must NEVER misbind onto bound child wdr_full_1!
+    $otherFullRefund = array_merge($overpaymentRefund, [
+        'withdrawal_id' => 'wdr_full_other',
+        'mode' => 'full',
+        'external_order_id' => 'craft_refund_tx_overpay_100',
+        'amount' => '100.00',
+    ]);
+    $transportOther = new MockTransport([]);
+    $gw2 = make_gateway($transportOther);
+    $signedOther = sign_webhook([
+        'event_id' => 'evt_cross_wdr_1',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1700000005,
+        'data' => $otherFullRefund,
+    ]);
+    set_webhook_request($signedOther['raw'], $signedOther['signature']);
+    $resOther = $gw2->processWebHook();
+    assert_eq(409, $resOther->statusCode, 'Cross-withdrawal webhook must NOT match a child bound to a different withdrawal_id');
+    assert_eq(0, count($transportOther->requests()));
+    assert_eq(100.0, $txService->refundableAmountForTransaction($purchaseTx));
+    assert_true(!(new CraftEventStore())->isCommitted('evt_cross_wdr_1'));
+
+    // (c) Even if an unbound (reference='') STATUS_PROCESSING child exists, an overpayment refund
+    // is STILL ignored after VerifiedRefund::fromApi() sees mode !== 'full'!
+    $unbound = $txService->createTransaction(null, $purchaseTx, TransactionRecord::TYPE_REFUND);
+    $unbound->status = TransactionRecord::STATUS_PROCESSING;
+    $unbound->reference = '';
+    $txService->add($unbound);
+
+    $overpayWithUnbound = array_merge($overpaymentRefund, ['withdrawal_id' => 'wdr_overpay_2']);
+    $gw3 = make_gateway(new MockTransport([
+        json_response(200, $overpayWithUnbound),
+        json_response(200, $liveInvoice),
+    ]));
+    $signedOverpay2 = sign_webhook([
+        'event_id' => 'evt_overpay_2',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1700000010,
+        'data' => $overpayWithUnbound,
+    ]);
+    set_webhook_request($signedOverpay2['raw'], $signedOverpay2['signature']);
+    $resOverpay2 = $gw3->processWebHook();
+    assert_eq(200, $resOverpay2->statusCode);
+    assert_eq('ignored_overpayment_refund', $resOverpay2->data['outcome']);
+    assert_eq(100.0, $txService->refundableAmountForTransaction($purchaseTx));
+}
+
+function test_reaudit_high2_refund_retry_key_after_timeout_vs_confirmed_cancelled(): void
+{
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $order = new Order();
+    $order->id = 502;
+    $order->totalPrice = 45.00;
+    $order->currency = 'USD';
+    $order->paymentCurrency = 'USD';
+
+    $parent = new Transaction();
+    $parent->gatewayId = 7;
+    $parent->hash = 'parent_retry_hash';
+    $parent->reference = 'inv_retry_45';
+    $parent->type = TransactionRecord::TYPE_PURCHASE;
+    $parent->status = TransactionRecord::STATUS_SUCCESS;
+    $parent->amount = 45.00;
+    $parent->paymentAmount = 45.00;
+    $parent->currency = 'USD';
+    $parent->paymentCurrency = 'USD';
+    $parent->setOrder($order);
+    $txService->add($parent);
+
+    // (a) Simulate a prior network-timeout failure child (reference = invoiceId, code = gateway_error):
+    // NOT a confirmed failed withdrawal -> retry MUST reuse craft_refund_{parentHash}!
+    $timeoutChild = $txService->createTransaction(null, $parent, TransactionRecord::TYPE_REFUND);
+    $timeoutChild->status = TransactionRecord::STATUS_FAILED;
+    $timeoutChild->reference = 'inv_retry_45';
+    $timeoutChild->code = 'gateway_error';
+    $txService->add($timeoutChild);
+
+    $attempt0 = $txService->createTransaction(null, $parent, TransactionRecord::TYPE_REFUND);
+    $attempt0->hash = 'child_attempt_0';
+    $transport0 = new MockTransport([
+        json_response(201, ['withdrawal_id' => 'wdr_try_0', 'status' => 'created']),
+    ]);
+    $gw0 = make_gateway($transport0);
+    $res0 = $gw0->refund($attempt0);
+    assert_true($res0->isProcessing());
+    $body0 = json_decode($transport0->requests()[0]['body'], true, 512, JSON_THROW_ON_ERROR);
+    assert_eq('craft_refund_parent_retry_hash', $body0['external_order_id']);
+
+    // Save the processing child + confirmed withdrawal.cancelled child for wdr_try_0
+    $attempt0->status = TransactionRecord::STATUS_PROCESSING;
+    $attempt0->reference = 'wdr_try_0';
+    $txService->add($attempt0);
+    $cancelledChild = $txService->createTransaction(null, $parent, TransactionRecord::TYPE_REFUND);
+    $cancelledChild->status = TransactionRecord::STATUS_FAILED;
+    $cancelledChild->reference = 'wdr_try_0';
+    $cancelledChild->code = 'withdrawal.cancelled';
+    $txService->add($cancelledChild);
+
+    // (b) Retry after confirmed withdrawal.cancelled MUST send craft_refund_{parentHash}_r1 and succeed!
+    assert_true($gw0->transactionSupportsRefund($parent));
+    $attempt1 = $txService->createTransaction(null, $parent, TransactionRecord::TYPE_REFUND);
+    $attempt1->hash = 'child_attempt_1';
+    $transport1 = new MockTransport([
+        json_response(201, ['withdrawal_id' => 'wdr_try_1', 'status' => 'created']),
+    ]);
+    $gw1 = make_gateway($transport1);
+    $res1 = $gw1->refund($attempt1);
+    assert_true($res1->isProcessing());
+    assert_eq('wdr_try_1', $res1->getTransactionReference());
+    $body1 = json_decode($transport1->requests()[0]['body'], true, 512, JSON_THROW_ON_ERROR);
+    assert_eq('craft_refund_parent_retry_hash_r1', $body1['external_order_id']);
+
+    // (c) parseParentHashFromRefundExternalOrderId & getTransactionHashFromWebhook strip _r{n} cleanly
+    assert_eq('parent_retry_hash', PaymosMapper::parseParentHashFromRefundExternalOrderId('craft_refund_parent_retry_hash'));
+    assert_eq('parent_retry_hash', PaymosMapper::parseParentHashFromRefundExternalOrderId('craft_refund_parent_retry_hash_r1'));
+    assert_eq('parent_retry_hash', PaymosMapper::parseParentHashFromRefundExternalOrderId('craft_refund_parent_retry_hash_r12'));
+    Craft::$app->request = new Request(json_encode([
+        'event_type' => 'withdrawal.completed',
+        'data' => ['type' => 'refund', 'withdrawal_id' => 'wdr_try_1', 'external_order_id' => 'craft_refund_parent_retry_hash_r1'],
+    ], JSON_THROW_ON_ERROR));
+    assert_eq('parent_retry_hash', $gw1->getTransactionHashFromWebhook());
+
+    // (d) Long hash stays <= 200 UTF-16 code units with _r12 suffix preserved
+    $longKey = PaymosMapper::buildRefundExternalOrderId(str_repeat('a', 250), 12);
+    assert_eq(200, strlen($longKey));
+    assert_true(str_ends_with($longKey, '_r12'));
+}
+
+function test_reaudit_high3_broken_server_credentials_during_webhook_returns_500_not_400(): void
+{
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $order = new Order();
+    $order->id = 503;
+    $order->totalPrice = 25.00;
+    $order->currency = 'USD';
+    $order->paymentCurrency = 'USD';
+
+    $tx = new Transaction();
+    $tx->gatewayId = 7;
+    $tx->hash = 'tx_cfg_500';
+    $tx->reference = 'inv_cfg_500';
+    $tx->status = TransactionRecord::STATUS_REDIRECT;
+    $tx->paymentAmount = 25.00;
+    $tx->paymentCurrency = 'USD';
+    $tx->setOrder($order);
+    $txService->add($tx);
+
+    // Validly signed webhook, but server has broken/missing API key -> MUST return 500 + Craft::error, NOT 400!
+    $gwBroken = make_gateway();
+    $gwBroken->setApiKey('');
+
+    $signed = sign_webhook([
+        'event_id' => 'evt_cfg_500',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => [
+            'invoice_id' => 'inv_cfg_500',
+            'project_id' => 'prj_craft_1',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => ['external_id' => 'tx_cfg_500', 'amount' => '25.00', 'currency' => 'USD'],
+        ],
+    ]);
+    set_webhook_request($signed['raw'], $signed['signature']);
+    $res = $gwBroken->processWebHook();
+    assert_eq(500, $res->statusCode, 'Broken server credentials during webhook must return 500, not 400');
+    assert_true(has_log('error', 'Unexpected error processing Paymos webhook'));
+    assert_true(!(new CraftEventStore())->isCommitted('evt_cfg_500'), 'Failed 500 delivery must NOT commit event_id');
+}
+
+function test_reaudit_medium1_unset_env_var_webhook_secret_and_default_network_fail_validate(): void
+{
+    reset_env();
+    // Neither UNSET_WEBHOOK_SECRET nor UNSET_DEFAULT_NETWORK exists in App::$env
+    $gw1 = make_gateway();
+    $gw1->setWebhookSecret('$UNSET_WEBHOOK_SECRET');
+    assert_true(!$gw1->validate(), 'Unresolved $UNSET_WEBHOOK_SECRET must fail validate() even with Yii2 skipOnEmpty default');
+    assert_true($gw1->getErrors('webhookSecret') !== []);
+
+    $gw2 = make_gateway();
+    $gw2->setDefaultNetwork('$UNSET_DEFAULT_NETWORK');
+    assert_true(!$gw2->validate(), 'Unresolved $UNSET_DEFAULT_NETWORK must fail validate()');
+    assert_true($gw2->getErrors('defaultNetwork') !== []);
+
+    // Explicitly empty optional fields still pass validate()
+    $gw3 = make_gateway(webhookSecret: '', defaultNetwork: null);
+    assert_true($gw3->validate(), 'Empty optional webhookSecret and defaultNetwork must pass validate()');
+}
+
+function test_reaudit_low1_partial_credit_settles_and_negative_outstanding_balance_handled_cleanly(): void
+{
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+
+    // (a) Order total is $100, prior $40 gift-voucher/store-credit applied -> outstandingBalance = $60.00!
+    // Paymos invoice & tx are $60.00 USD -> MUST settle cleanly in both completePurchase() and processWebHook()!
+    $creditOrder = new Order();
+    $creditOrder->id = 504;
+    $creditOrder->currency = 'USD';
+    $creditOrder->paymentCurrency = 'USD';
+    $creditOrder->totalPrice = 100.00;
+    $creditOrder->outstandingBalance = 60.00;
+
+    $creditTx = new Transaction();
+    $creditTx->gatewayId = 7;
+    $creditTx->hash = 'tx_partial_credit_60';
+    $creditTx->reference = 'inv_partial_credit_60';
+    $creditTx->status = TransactionRecord::STATUS_REDIRECT;
+    $creditTx->amount = 60.00;
+    $creditTx->paymentAmount = 60.00;
+    $creditTx->currency = 'USD';
+    $creditTx->paymentCurrency = 'USD';
+    $creditTx->setOrder($creditOrder);
+    $txService->add($creditTx);
+
+    $paid60 = [
+        'invoice_id' => 'inv_partial_credit_60',
+        'project_id' => 'prj_craft_1',
+        'status' => 'paid',
+        'is_test' => true,
+        'order' => ['external_id' => 'tx_partial_credit_60', 'amount' => '60.00', 'currency' => 'USD'],
+    ];
+    $gwCredit = make_gateway(new MockTransport([
+        json_response(200, $paid60),
+        json_response(200, $paid60),
+    ]));
+
+    $cpRes = $gwCredit->completePurchase($creditTx);
+    assert_true($cpRes->isSuccessful(), 'Order with prior store credit matching outstandingBalance must settle');
+
+    $signed60 = sign_webhook([
+        'event_id' => 'evt_partial_credit_60',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => $paid60,
+    ]);
+    set_webhook_request($signed60['raw'], $signed60['signature']);
+    $whRes = $gwCredit->processWebHook();
+    assert_eq(200, $whRes->statusCode);
+    assert_eq('success', $whRes->data['outcome']);
+    assert_true($txService->isTransactionSuccessful($creditTx));
+
+    // (b) Negative outstandingBalance (-5.00) -> clean AmountGuard mismatch (NOT uncaught exception / 500)!
+    $negOrder = new Order();
+    $negOrder->id = 505;
+    $negOrder->currency = 'USD';
+    $negOrder->paymentCurrency = 'USD';
+    $negOrder->totalPrice = 100.00;
+    $negOrder->outstandingBalance = -5.00;
+
+    $negTx = new Transaction();
+    $negTx->gatewayId = 7;
+    $negTx->hash = 'tx_neg_bal';
+    $negTx->reference = 'inv_neg_bal';
+    $negTx->status = TransactionRecord::STATUS_REDIRECT;
+    $negTx->paymentAmount = 50.00;
+    $negTx->paymentCurrency = 'USD';
+    $negTx->setOrder($negOrder);
+    $txService->add($negTx);
+
+    $paid50 = [
+        'invoice_id' => 'inv_neg_bal',
+        'project_id' => 'prj_craft_1',
+        'status' => 'paid',
+        'is_test' => true,
+        'order' => ['external_id' => 'tx_neg_bal', 'amount' => '50.00', 'currency' => 'USD'],
+    ];
+    $gwNeg = make_gateway(new MockTransport([
+        json_response(200, $paid50),
+        json_response(200, $paid50),
+    ]));
+
+    Craft::resetLogs();
+    $negCp = $gwNeg->completePurchase($negTx);
+    assert_true(!$negCp->isSuccessful());
+    assert_eq('amount_mismatch', $negCp->getCode(), 'Negative outstandingBalance must produce amount_mismatch, not gateway_error');
+    assert_true(has_log('error', 'Manual review required'));
+
+    Craft::resetLogs();
+    $signedNeg = sign_webhook([
+        'event_id' => 'evt_neg_bal',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => $paid50,
+    ]);
+    set_webhook_request($signedNeg['raw'], $signedNeg['signature']);
+    $negWh = $gwNeg->processWebHook();
+    assert_eq(200, $negWh->statusCode);
+    assert_eq('amount_mismatch_manual_review', $negWh->data['status']);
+    assert_true(!$txService->isTransactionSuccessful($negTx));
+    assert_true(has_log('error', 'Manual review required'));
 }
 
 $count = 0;
