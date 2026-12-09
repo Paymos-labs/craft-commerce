@@ -171,6 +171,46 @@ function assert_true(bool $cond, string $msg = 'Assertion failed'): void
     }
 }
 
+/**
+ * Assert that a webhook HTTP error response strictly conforms to Paymos's canonical
+ * RFC 9457 ProblemDetails contract, even after Yii2's Response::prepare() runs.
+ *
+ * @param list<string> $forbiddenSubstrings
+ * @return array{type: string, title: string, status: int, detail: string, code: string}
+ */
+function assert_problem_response(
+    Response $res,
+    int $expectedStatus,
+    string $expectedCode,
+    string $expectedTitle,
+    array $forbiddenSubstrings = []
+): array {
+    $res->prepare();
+    assert_eq($expectedStatus, $res->statusCode, 'ProblemDetails HTTP status');
+    assert_eq(Response::FORMAT_RAW, $res->format, 'ProblemDetails must use FORMAT_RAW so Craft/Yii2 preserves Content-Type');
+    assert_eq(null, $res->data, 'ProblemDetails must leave $data null under FORMAT_RAW');
+    assert_eq('application/problem+json; charset=utf-8', $res->getHeaders()->get('Content-Type'), 'ProblemDetails Content-Type');
+    assert_eq('nosniff', $res->getHeaders()->get('X-Content-Type-Options'), 'ProblemDetails X-Content-Type-Options');
+    assert_eq('no-store', $res->getHeaders()->get('Cache-Control'), 'ProblemDetails Cache-Control');
+    assert_true(is_string($res->content) && $res->content !== '', 'ProblemDetails must populate JSON $content');
+
+    $decoded = json_decode($res->content, true, 512, JSON_THROW_ON_ERROR);
+    assert_true(is_array($decoded), 'ProblemDetails body must be a JSON object');
+    assert_eq(['type', 'title', 'status', 'detail', 'code'], array_keys($decoded), 'ProblemDetails exact canonical field set');
+    assert_true(!array_key_exists('error', $decoded), 'Legacy "error" key must not exist');
+    assert_eq('https://paymos.io/docs/errors/codes#' . $expectedCode, $decoded['type']);
+    assert_eq($expectedTitle, $decoded['title']);
+    assert_eq($expectedStatus, $decoded['status']);
+    assert_eq($expectedCode, $decoded['code']);
+    assert_true(is_string($decoded['detail']) && trim($decoded['detail']) !== '', 'ProblemDetails detail must be non-empty');
+
+    foreach ($forbiddenSubstrings as $forbidden) {
+        assert_true(!str_contains($res->content, $forbidden), "ProblemDetails leaked forbidden substring: {$forbidden}");
+    }
+
+    return $decoded;
+}
+
 // ── Conformance Vectors (plugins/sdk-conformance/contract.json) ───────────────
 
 function test_conformance_post_signing_vector(): void
@@ -521,8 +561,7 @@ function test_c3_in_flight_event_returns_409_and_does_not_commit(): void
     $signed = sign_webhook($event);
     set_webhook_request($signed['raw'], $signed['signature']);
     $res = $gw->processWebHook();
-    assert_eq(409, $res->statusCode);
-    assert_eq('in_progress', $res->data['status']);
+    assert_problem_response($res, 409, 'webhook_event_in_progress', 'Conflict', ['evt_inflight_1']);
     assert_true(!(new CraftEventStore())->isCommitted('evt_inflight_1'));
 }
 
@@ -580,7 +619,7 @@ function test_c4_gateway_isolation_rejects_foreign_transactions(): void
     $signed = sign_webhook($event);
     set_webhook_request($signed['raw'], $signed['signature']);
     $whRes = $gw->processWebHook();
-    assert_eq(403, $whRes->statusCode);
+    assert_problem_response($whRes, 403, 'gateway_mismatch', 'Forbidden', ['foreign_tx_hash']);
     assert_eq(0, count($transport->requests()));
 }
 
@@ -627,8 +666,7 @@ function test_c4_reverse_verification_rejects_sandbox_live_and_project_mismatch(
     ]);
     set_webhook_request($signed['raw'], $signed['signature']);
     $resWh = $gwLive->processWebHook();
-    assert_eq(409, $resWh->statusCode);
-    assert_eq('environment_mismatch', $resWh->data['error']);
+    assert_problem_response($resWh, 409, 'environment_mismatch', 'Conflict');
     assert_true(!$txService->isTransactionSuccessful($tx));
 
     // Wrong project_id -> rejected in completePurchase too
@@ -1160,7 +1198,7 @@ function test_h4_unmatched_webhook_returns_409_and_save_failure_returns_500(): v
     $signed = sign_webhook($event);
     set_webhook_request($signed['raw'], $signed['signature']);
     $res409 = $gw->processWebHook();
-    assert_eq(409, $res409->statusCode);
+    assert_problem_response($res409, 409, 'transaction_not_found', 'Conflict');
     assert_true(!(new CraftEventStore())->isCommitted('evt_race_409'));
 
     // Now the redirect transaction commits; simulate DB save failure -> 500 & NOT committed!
@@ -1183,7 +1221,7 @@ function test_h4_unmatched_webhook_returns_409_and_save_failure_returns_500(): v
     ]));
     set_webhook_request($signed['raw'], $signed['signature']);
     $res500 = $gw2->processWebHook();
-    assert_eq(500, $res500->statusCode);
+    assert_problem_response($res500, 500, 'transaction_persistence_failed', 'Internal Server Error');
     assert_true(has_log('error', 'Failed to save'));
     assert_true(!(new CraftEventStore())->isCommitted('evt_race_409'));
 
@@ -1324,31 +1362,41 @@ function test_m2_webhook_status_codes_and_canonical_fields_only(): void
 
     // 413 on > 1 MiB body (even with missing signature!)
     set_webhook_request(str_repeat('x', Gateway::MAX_WEBHOOK_BODY_BYTES + 1), '');
-    assert_eq(413, $gw->processWebHook()->statusCode);
+    assert_problem_response($gw->processWebHook(), 413, 'payload_too_large', 'Payload Too Large');
 
     // 401 on missing signature
     set_webhook_request('{}', '');
-    assert_eq(401, $gw->processWebHook()->statusCode);
+    assert_problem_response($gw->processWebHook(), 401, 'missing_webhook_signature', 'Unauthorized');
 
     // 401 on invalid signature
     set_webhook_request('{}', 't=1700000000,v1=0000000000000000000000000000000000000000000000000000000000000000');
-    assert_eq(401, $gw->processWebHook()->statusCode);
+    assert_problem_response($gw->processWebHook(), 401, 'invalid_webhook_signature', 'Unauthorized');
 
     // 401 on timestamp skew (> 300s)
     $skewed = sign_webhook(['event_id' => 'evt_skew', 'event_type' => 'invoice.paid', 'version' => 1, 'occurred_at' => 1700000000, 'data' => []], 'whsec_test_secret', 1699999000);
     set_webhook_request($skewed['raw'], $skewed['signature']);
-    assert_eq(401, $gw->processWebHook()->statusCode);
+    assert_problem_response($gw->processWebHook(), 401, 'invalid_webhook_signature', 'Unauthorized');
 
-    // 400 on valid signature over invalid JSON / JSON list
+    // 400 on valid signature over invalid JSON / JSON list / non-object data
     $badJson = 'not-json';
     $sigBadJson = 't=1700000000,v1=' . hash_hmac('sha256', "1700000000.{$badJson}", 'whsec_test_secret');
     set_webhook_request($badJson, $sigBadJson);
-    assert_eq(400, $gw->processWebHook()->statusCode);
+    assert_problem_response($gw->processWebHook(), 400, 'invalid_webhook_payload', 'Bad Request', ['not valid JSON']);
 
     $listJson = '["not","an","object"]';
     $sigList = 't=1700000000,v1=' . hash_hmac('sha256', "1700000000.{$listJson}", 'whsec_test_secret');
     set_webhook_request($listJson, $sigList);
-    assert_eq(400, $gw->processWebHook()->statusCode);
+    assert_problem_response($gw->processWebHook(), 400, 'invalid_webhook_payload', 'Bad Request', ['event_id must be']);
+
+    $listData = sign_webhook([
+        'event_id' => 'evt_list_data',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => ['a', 'b'],
+    ]);
+    set_webhook_request($listData['raw'], $listData['signature']);
+    assert_problem_response($gw->processWebHook(), 400, 'invalid_webhook_payload', 'Bad Request');
 
     // 400 when invoice webhook only sends non-canonical data.id / top-level external_order_id
     $legacyOnly = sign_webhook([
@@ -1359,12 +1407,12 @@ function test_m2_webhook_status_codes_and_canonical_fields_only(): void
         'data' => ['id' => 'inv_old', 'external_order_id' => 'tx_old', 'status' => 'paid'],
     ]);
     set_webhook_request($legacyOnly['raw'], $legacyOnly['signature']);
-    assert_eq(400, $gw->processWebHook()->statusCode);
+    assert_problem_response($gw->processWebHook(), 400, 'invalid_webhook_payload', 'Bad Request');
 
     // 500 when webhook secret is not configured
     $gwNoSecret = make_gateway(webhookSecret: '');
     set_webhook_request('{}', 't=1700000000,v1=abc');
-    assert_eq(500, $gwNoSecret->processWebHook()->statusCode);
+    assert_problem_response($gwNoSecret->processWebHook(), 500, 'webhook_not_configured', 'Internal Server Error');
 }
 
 function test_m4_purchase_never_sends_email_as_client_id(): void
@@ -1441,6 +1489,7 @@ function test_l1_l2_capabilities_templates_plugin_and_manifest(): void
     assert_eq('Paymos\\CraftCommerce\\Plugin', $composer['extra']['class']);
 
     $changelog = (string) file_get_contents($root . '/CHANGELOG.md');
+    assert_true(str_contains($changelog, '## 1.1.1 - 2026-12-09'));
     assert_true(str_contains($changelog, '## 1.1.0 - 2026-12-08'));
     $svg = (string) file_get_contents($root . '/src/icon.svg');
     assert_true(str_contains($svg, '<svg') && str_contains($svg, 'viewBox='));
@@ -1543,7 +1592,7 @@ function test_reaudit_high1_overpayment_refund_and_cross_withdrawal_no_misbindin
     ]);
     set_webhook_request($signedOther['raw'], $signedOther['signature']);
     $resOther = $gw2->processWebHook();
-    assert_eq(409, $resOther->statusCode, 'Cross-withdrawal webhook must NOT match a child bound to a different withdrawal_id');
+    assert_problem_response($resOther, 409, 'transaction_not_found', 'Conflict');
     assert_eq(0, count($transportOther->requests()));
     assert_eq(100.0, $txService->refundableAmountForTransaction($purchaseTx));
     assert_true(!(new CraftEventStore())->isCommitted('evt_cross_wdr_1'));
@@ -1695,7 +1744,7 @@ function test_reaudit_high3_broken_server_credentials_during_webhook_returns_500
     ]);
     set_webhook_request($signed['raw'], $signed['signature']);
     $res = $gwBroken->processWebHook();
-    assert_eq(500, $res->statusCode, 'Broken server credentials during webhook must return 500, not 400');
+    assert_problem_response($res, 500, 'internal_error', 'Internal Server Error', ['apiKey', 'pk_', 'sk_', 'non-empty string']);
     assert_true(has_log('error', 'Unexpected error processing Paymos webhook'));
     assert_true(!(new CraftEventStore())->isCommitted('evt_cfg_500'), 'Failed 500 delivery must NOT commit event_id');
 }
@@ -1823,6 +1872,316 @@ function test_reaudit_low1_partial_credit_settles_and_negative_outstanding_balan
     assert_eq('amount_mismatch_manual_review', $negWh->data['status']);
     assert_true(!$txService->isTransactionSuccessful($negTx));
     assert_true(has_log('error', 'Manual review required'));
+}
+
+// ── RFC 9457 ProblemDetails & Zero Exception Leakage (1.1.1) ──────────────────
+
+function test_rfc9457_refund_and_invoice_webhook_errors_return_canonical_problem_details(): void
+{
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $order = new Order();
+    $order->id = 601;
+    $order->totalPrice = 80.00;
+    $order->currency = 'USD';
+    $order->paymentCurrency = 'USD';
+
+    $purchaseTx = new Transaction();
+    $purchaseTx->gatewayId = 7;
+    $purchaseTx->hash = 'tx_pd_80';
+    $purchaseTx->reference = 'inv_pd_80';
+    $purchaseTx->type = TransactionRecord::TYPE_PURCHASE;
+    $purchaseTx->status = TransactionRecord::STATUS_SUCCESS;
+    $purchaseTx->amount = 80.00;
+    $purchaseTx->paymentAmount = 80.00;
+    $purchaseTx->currency = 'USD';
+    $purchaseTx->paymentCurrency = 'USD';
+    $purchaseTx->setOrder($order);
+    $txService->add($purchaseTx);
+
+    $refundTx = $txService->createTransaction(null, $purchaseTx, TransactionRecord::TYPE_REFUND);
+    $refundTx->status = TransactionRecord::STATUS_PROCESSING;
+    $refundTx->reference = 'wdr_pd_80';
+    $txService->add($refundTx);
+
+    $gw = make_gateway();
+
+    // 1. Missing withdrawal_id -> 400 invalid_webhook_payload
+    $signedMissingWdr = sign_webhook([
+        'event_id' => 'evt_pd_missing_wdr',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => ['type' => 'refund', 'status' => 'completed'],
+    ]);
+    set_webhook_request($signedMissingWdr['raw'], $signedMissingWdr['signature']);
+    assert_problem_response($gw->processWebHook(), 400, 'invalid_webhook_payload', 'Bad Request');
+
+    // 2. Foreign refund transaction -> 403 gateway_mismatch
+    $foreignRefund = new Transaction();
+    $foreignRefund->gatewayId = 999;
+    $foreignRefund->type = TransactionRecord::TYPE_REFUND;
+    $foreignRefund->status = TransactionRecord::STATUS_PROCESSING;
+    $foreignRefund->reference = 'wdr_foreign_999';
+    $txService->add($foreignRefund);
+
+    $signedForeignWdr = sign_webhook([
+        'event_id' => 'evt_pd_foreign_wdr',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => ['type' => 'refund', 'withdrawal_id' => 'wdr_foreign_999', 'status' => 'completed'],
+    ]);
+    set_webhook_request($signedForeignWdr['raw'], $signedForeignWdr['signature']);
+    assert_problem_response($gw->processWebHook(), 403, 'gateway_mismatch', 'Forbidden');
+
+    // 3. Refund with foreign parent purchase transaction -> 403 gateway_mismatch
+    $foreignParent = new Transaction();
+    $foreignParent->gatewayId = 999;
+    $foreignParent->type = TransactionRecord::TYPE_PURCHASE;
+    $foreignParent->status = TransactionRecord::STATUS_SUCCESS;
+    $foreignParent->reference = 'inv_foreign_parent';
+    $txService->add($foreignParent);
+
+    $orphanRefund = $txService->createTransaction(null, $foreignParent, TransactionRecord::TYPE_REFUND);
+    $orphanRefund->gatewayId = 7;
+    $orphanRefund->status = TransactionRecord::STATUS_PROCESSING;
+    $orphanRefund->reference = 'wdr_orphan_parent';
+    $txService->add($orphanRefund);
+
+    $signedOrphan = sign_webhook([
+        'event_id' => 'evt_pd_orphan_parent',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => ['type' => 'refund', 'withdrawal_id' => 'wdr_orphan_parent', 'status' => 'completed'],
+    ]);
+    set_webhook_request($signedOrphan['raw'], $signedOrphan['signature']);
+    assert_problem_response($gw->processWebHook(), 403, 'gateway_mismatch', 'Forbidden');
+
+    // 4. Live refund missing invoice_id -> 409 missing_invoice_id
+    $gwMissingInv = make_gateway(new MockTransport([
+        json_response(200, ['withdrawal_id' => 'wdr_pd_80', 'status' => 'completed', 'type' => 'refund']),
+    ]));
+    $signedNoInv = sign_webhook([
+        'event_id' => 'evt_pd_no_inv',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => ['type' => 'refund', 'withdrawal_id' => 'wdr_pd_80', 'status' => 'completed'],
+    ]);
+    set_webhook_request($signedNoInv['raw'], $signedNoInv['signature']);
+    assert_problem_response($gwMissingInv->processWebHook(), 409, 'missing_invoice_id', 'Conflict');
+
+    // 5. Invalid VerifiedRefund evidence -> 409 refund_evidence_invalid with ZERO exception message leakage
+    $badEvidenceRefund = [
+        'withdrawal_id' => 'wdr_pd_80',
+        'invoice_id' => 'inv_pd_80',
+        'mode' => 'full',
+        'status' => 'completed',
+        'is_test' => true,
+        'type' => 'refund',
+        'project_id' => 'prj_craft_1',
+        // Missing required destination_address/amount/currency -> VerifiedRefund::fromApi throws UnexpectedValueException
+    ];
+    $liveInvoice = [
+        'invoice_id' => 'inv_pd_80',
+        'project_id' => 'prj_craft_1',
+        'status' => 'paid',
+        'is_test' => true,
+        'order' => ['external_id' => 'tx_pd_80', 'amount' => '80.00', 'currency' => 'USD'],
+    ];
+    $gwBadEvidence = make_gateway(new MockTransport([
+        json_response(200, $badEvidenceRefund),
+        json_response(200, $liveInvoice),
+    ]));
+    $signedBadEv = sign_webhook([
+        'event_id' => 'evt_pd_bad_ev',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => $badEvidenceRefund,
+    ]);
+    set_webhook_request($signedBadEv['raw'], $signedBadEv['signature']);
+    assert_problem_response($gwBadEvidence->processWebHook(), 409, 'refund_evidence_invalid', 'Conflict', ['UnexpectedValueException', 'destination_address']);
+
+    // 6. Refund binding mismatch (wrong project_id) -> 409 refund_binding_mismatch
+    $validRefundBase = [
+        'withdrawal_id' => 'wdr_pd_80',
+        'invoice_id' => 'inv_pd_80',
+        'mode' => 'full',
+        'external_order_id' => 'craft_refund_tx_pd_80',
+        'status' => 'completed',
+        'is_test' => true,
+        'amount' => '80.00',
+        'currency' => 'USDT',
+        'network' => 'TRC20',
+        'first_sender' => 'TN3W4H6rK2ce4vX9YnFQHwKENnHjoxb3m9',
+        'destination_address' => 'TN3W4H6rK2ce4vX9YnFQHwKENnHjoxb3m9',
+        'type' => 'refund',
+        'project_id' => 'prj_WRONG',
+    ];
+    $gwWrongProj = make_gateway(new MockTransport([
+        json_response(200, $validRefundBase),
+        json_response(200, array_merge($liveInvoice, ['project_id' => 'prj_WRONG'])),
+    ]));
+    $signedWrongProj = sign_webhook([
+        'event_id' => 'evt_pd_wrong_proj',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => $validRefundBase,
+    ]);
+    set_webhook_request($signedWrongProj['raw'], $signedWrongProj['signature']);
+    assert_problem_response($gwWrongProj->processWebHook(), 409, 'refund_binding_mismatch', 'Conflict', ['prj_WRONG']);
+
+    // 7. Refund status mismatch (webhook says completed, live API says signed) -> 409 status_mismatch
+    $signedRefundLive = array_merge($validRefundBase, ['project_id' => 'prj_craft_1', 'status' => 'signed']);
+    $gwStatusMismatch = make_gateway(new MockTransport([
+        json_response(200, $signedRefundLive),
+        json_response(200, $liveInvoice),
+    ]));
+    $signedStatusMismatch = sign_webhook([
+        'event_id' => 'evt_pd_status_mismatch',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => array_merge($signedRefundLive, ['status' => 'completed']),
+    ]);
+    set_webhook_request($signedStatusMismatch['raw'], $signedStatusMismatch['signature']);
+    assert_problem_response($gwStatusMismatch->processWebHook(), 409, 'status_mismatch', 'Conflict');
+
+    // 8. Refund saveTransaction failure -> 500 transaction_persistence_failed
+    $completedRefundLive = array_merge($validRefundBase, ['project_id' => 'prj_craft_1', 'status' => 'completed']);
+    $txService->failNextSave = true;
+    $gwSaveFail = make_gateway(new MockTransport([
+        json_response(200, $completedRefundLive),
+        json_response(200, $liveInvoice),
+    ]));
+    $signedSaveFail = sign_webhook([
+        'event_id' => 'evt_pd_ref_save_fail',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => $completedRefundLive,
+    ]);
+    set_webhook_request($signedSaveFail['raw'], $signedSaveFail['signature']);
+    assert_problem_response($gwSaveFail->processWebHook(), 500, 'transaction_persistence_failed', 'Internal Server Error');
+
+    // 9. Invoice expired saveTransaction failure -> 500 transaction_persistence_failed
+    $openTx = new Transaction();
+    $openTx->gatewayId = 7;
+    $openTx->hash = 'tx_pd_exp';
+    $openTx->reference = 'inv_pd_exp';
+    $openTx->status = TransactionRecord::STATUS_REDIRECT;
+    $openTx->paymentAmount = 80.00;
+    $openTx->paymentCurrency = 'USD';
+    $openTx->setOrder($order);
+    $txService->add($openTx);
+
+    $expiredInv = [
+        'invoice_id' => 'inv_pd_exp',
+        'project_id' => 'prj_craft_1',
+        'status' => 'expired',
+        'is_test' => true,
+        'order' => ['external_id' => 'tx_pd_exp', 'amount' => '80.00', 'currency' => 'USD'],
+    ];
+    $txService->failNextSave = true;
+    $gwExpFail = make_gateway(new MockTransport([json_response(200, $expiredInv)]));
+    $signedExpFail = sign_webhook([
+        'event_id' => 'evt_pd_exp_save_fail',
+        'event_type' => 'invoice.expired',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => $expiredInv,
+    ]);
+    set_webhook_request($signedExpFail['raw'], $signedExpFail['signature']);
+    assert_problem_response($gwExpFail->processWebHook(), 500, 'transaction_persistence_failed', 'Internal Server Error');
+}
+
+function test_rfc9457_zero_exception_leakage_and_secret_redaction_in_logs(): void
+{
+    reset_env();
+    $txService = CommercePlugin::getInstance()->getTransactions();
+    $order = new Order();
+    $order->id = 602;
+    $order->totalPrice = 30.00;
+    $order->currency = 'USD';
+    $order->paymentCurrency = 'USD';
+
+    $tx = new Transaction();
+    $tx->gatewayId = 7;
+    $tx->hash = 'tx_leak_test';
+    $tx->reference = 'inv_leak_test';
+    $tx->status = TransactionRecord::STATUS_REDIRECT;
+    $tx->paymentAmount = 30.00;
+    $tx->paymentCurrency = 'USD';
+    $tx->setOrder($order);
+    $txService->add($tx);
+
+    // Transport throws RuntimeException whose message starts with "Webhook " AND contains secrets + CRLF.
+    // Must return 500 internal_error (NOT 400!), never leak message over HTTP, and redact secrets in Craft::error logs.
+    $secretCrashTransport = new class implements TransportInterface {
+        public function request($method, $url, array $headers, $body, $timeoutSeconds)
+        {
+            throw new \RuntimeException(
+                "Webhook upstream crash 10.9.8.7 using sk_test_secret and whsec_test_secret and sk_live_other999\r\nAuthorization: HMAC-SHA256 pk_live_abc:sig999"
+            );
+        }
+    };
+
+    $gw = make_gateway($secretCrashTransport);
+    $signed = sign_webhook([
+        'event_id' => 'evt_leak_crash_1',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => 1700000000,
+        'data' => [
+            'invoice_id' => 'inv_leak_test',
+            'project_id' => 'prj_craft_1',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => ['external_id' => 'tx_leak_test', 'amount' => '30.00', 'currency' => 'USD'],
+        ],
+    ]);
+    Craft::resetLogs();
+    set_webhook_request($signed['raw'], $signed['signature']);
+    $res = $gw->processWebHook();
+    assert_problem_response($res, 500, 'internal_error', 'Internal Server Error', [
+        '10.9.8.7',
+        'sk_test_secret',
+        'whsec_test_secret',
+        'sk_live_other999',
+        'sig999',
+        'upstream crash',
+    ]);
+
+    // Verify server-side Craft::error log redacted every secret and stripped CRLF
+    assert_true(has_log('error', '[REDACTED]'), 'Expected redacted secret marker in webhook error log');
+    assert_true(!has_log('error', 'sk_test_secret'), 'Configured API secret must be redacted from logs');
+    assert_true(!has_log('error', 'whsec_test_secret'), 'Configured webhook secret must be redacted from logs');
+    assert_true(!has_log('error', 'sk_live_other999'), 'sk_live_* secret prefix must be redacted from logs');
+    assert_true(!has_log('error', 'sig999'), 'HMAC-SHA256 Authorization token must be redacted from logs');
+    foreach (Craft::$logs as $entry) {
+        assert_true(!str_contains($entry['message'], "\r") && !str_contains($entry['message'], "\n"), 'Log entries must strip CR/LF control characters');
+    }
+
+    // Verify purchase(), completePurchase(), and refund() also never leak exceptions and redact secrets in logs
+    Craft::resetLogs();
+    $pRes = $gw->purchase($tx, new OffsitePaymentForm());
+    $cRes = $gw->completePurchase($tx);
+    $rRes = $gw->refund($tx);
+    foreach ([$pRes, $cRes, $rRes] as $resp) {
+        assert_true(!$resp->isSuccessful() && !$resp->isRedirect() && !$resp->isProcessing());
+        foreach (['10.9.8.7', 'sk_test_secret', 'whsec_test_secret', 'sk_live_other999', 'sig999', 'upstream crash'] as $secret) {
+            assert_true(!str_contains($resp->getMessage(), $secret), "Gateway response leaked {$secret}");
+        }
+    }
+    assert_true(has_log('error', '[REDACTED]'), 'Expected redacted secret marker in gateway logs');
+    assert_true(!has_log('error', 'sk_test_secret'));
+    assert_true(!has_log('error', 'whsec_test_secret'));
+    assert_true(!has_log('error', 'sk_live_other999'));
+    assert_true(!has_log('error', 'sig999'));
 }
 
 $count = 0;

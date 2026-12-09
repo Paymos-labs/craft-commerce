@@ -108,6 +108,24 @@ namespace craft\web {
             {
                 return $this->headers[strtolower($name)] ?? $default;
             }
+
+            public function set(string $name, string $value = ''): self
+            {
+                $this->headers[strtolower($name)] = $value;
+
+                return $this;
+            }
+
+            public function has(string $name): bool
+            {
+                return array_key_exists(strtolower($name), $this->headers);
+            }
+
+            /** @return array<string, string> */
+            public function toArray(): array
+            {
+                return $this->headers;
+            }
         }
     }
 
@@ -139,12 +157,42 @@ namespace craft\web {
     if (!class_exists(Response::class)) {
         class Response
         {
+            public const FORMAT_RAW = 'raw';
             public const FORMAT_JSON = 'json';
 
             public string $format = '';
             public int $statusCode = 200;
             public mixed $data = null;
+            public ?string $content = null;
+            public HeaderCollection $headers;
             public ?string $redirectedTo = null;
+
+            public function __construct()
+            {
+                $this->headers = new HeaderCollection();
+            }
+
+            public function getHeaders(): HeaderCollection
+            {
+                return $this->headers;
+            }
+
+            /**
+             * Mirrors yii\web\Response::prepare() + JsonResponseFormatter behavior so tests
+             * verify FORMAT_RAW preserves application/problem+json; charset=utf-8 without
+             * being clobbered by Yii2's JsonResponseFormatter.
+             */
+            public function prepare(): void
+            {
+                if ($this->format === self::FORMAT_JSON) {
+                    $this->headers->set('Content-Type', 'application/json; charset=UTF-8');
+                    $this->content = json_encode($this->data, JSON_THROW_ON_ERROR);
+                } elseif ($this->format === self::FORMAT_RAW) {
+                    if ($this->data !== null) {
+                        $this->content = is_string($this->data) ? $this->data : (string) $this->data;
+                    }
+                }
+            }
 
             public function redirect(string $url): self
             {

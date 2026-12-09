@@ -1,5 +1,13 @@
 # Release Notes for Paymos for Craft Commerce
 
+## 1.1.1 - 2026-12-09
+
+### Security
+- Standardized all webhook HTTP error responses (`400`/`401`/`403`/`409`/`413`/`500`) in `Gateway::processWebHook()` on Paymos's canonical RFC 9457 `ProblemDetails` format (`Content-Type: application/problem+json; charset=utf-8`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and `{type, title, status, detail, code}` payload with `type` anchored at `https://paymos.io/docs/errors/codes#<code>`), replacing all legacy `error`-key envelopes.
+- Used `Response::FORMAT_RAW` with an explicitly JSON-encoded `$content` string and `$data = null` for webhook error responses so Craft/Yii2's `JsonResponseFormatter` preserves `application/problem+json; charset=utf-8` verbatim on the wire.
+- Eliminated runtime exception-message inspection in webhook dispatch and allowlisted `InvoiceReverseVerifier` failure reasons to static safe RFC 9457 `(code, detail)` pairs, guaranteeing zero exception-message leakage over HTTP.
+- Added secret and control-character redaction (`sk_live_*`, `sk_test_*`, `whsec_*`, `HMAC-SHA256`, and configured gateway secrets) to server-side exception logs across `purchase()`, `completePurchase()`, `refund()`, and `processWebHook()`.
+
 ## 1.1.0 - 2026-12-08
 
 ### Security

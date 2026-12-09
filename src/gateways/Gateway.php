@@ -47,6 +47,20 @@ class Gateway extends BaseGateway
 {
     public const MAX_WEBHOOK_BODY_BYTES = 1048576; // 1 MiB
     private const LOG_CATEGORY = 'paymos-commerce';
+    private const PROBLEM_CONTENT_TYPE = 'application/problem+json; charset=utf-8';
+    private const PROBLEM_TYPE_BASE = 'https://paymos.io/docs/errors/codes#';
+    private const MAX_LOG_MESSAGE_LENGTH = 500;
+
+    /** @var array<int, string> */
+    private const HTTP_STATUS_TITLES = [
+        400 => 'Bad Request',
+        401 => 'Unauthorized',
+        403 => 'Forbidden',
+        405 => 'Method Not Allowed',
+        409 => 'Conflict',
+        413 => 'Payload Too Large',
+        500 => 'Internal Server Error',
+    ];
 
     private ?string $_apiKey = null;
     private ?string $_apiSecret = null;
@@ -546,7 +560,7 @@ class Gateway extends BaseGateway
                         ];
                     }
                 } catch (\InvalidArgumentException $e) {
-                    Craft::info('Omitting Paymos invoice products[] due to non-standard line item price: ' . $e->getMessage(), self::LOG_CATEGORY);
+                    Craft::info('Omitting Paymos invoice products[] due to non-standard line item price: ' . $this->redactForLog($e->getMessage()), self::LOG_CATEGORY);
                     $lineItems = [];
                 }
             }
@@ -600,10 +614,7 @@ class Gateway extends BaseGateway
 
             return PaymosResponse::redirectTo($checkoutUrl, $invoiceId, $invoice);
         } catch (ApiException $e) {
-            Craft::error(
-                sprintf('Paymos API error during purchase (%d %s): %s', $e->statusCode(), $e->errorCode(), $e->getMessage()),
-                self::LOG_CATEGORY
-            );
+            Craft::error(sprintf('Paymos API error during purchase (%d %s): %s', $e->statusCode(), $e->errorCode(), $this->redactForLog($e->getMessage())), self::LOG_CATEGORY);
 
             return PaymosResponse::failure(
                 'Unable to start Paymos checkout right now. Please try again.',
@@ -612,10 +623,7 @@ class Gateway extends BaseGateway
                 $e->errorCode() !== '' ? $e->errorCode() : (string) $e->statusCode()
             );
         } catch (\Throwable $e) {
-            Craft::error(
-                sprintf('Unexpected error during Paymos purchase: %s', $e->getMessage()),
-                self::LOG_CATEGORY
-            );
+            Craft::error(sprintf('Unexpected error during Paymos purchase: %s', $this->redactForLog($e->getMessage())), self::LOG_CATEGORY);
 
             return PaymosResponse::failure(
                 'Unable to start Paymos checkout right now. Please try again.',
@@ -707,10 +715,7 @@ class Gateway extends BaseGateway
                 $status !== '' ? $status : 'payment_failed'
             );
         } catch (ApiException $e) {
-            Craft::error(
-                sprintf('Paymos API error during completePurchase (%d %s) for %s: %s', $e->statusCode(), $e->errorCode(), $invoiceId, $e->getMessage()),
-                self::LOG_CATEGORY
-            );
+            Craft::error(sprintf('Paymos API error during completePurchase (%d %s) for %s: %s', $e->statusCode(), $e->errorCode(), $invoiceId, $this->redactForLog($e->getMessage())), self::LOG_CATEGORY);
 
             return PaymosResponse::failure(
                 'Unable to verify Paymos payment status right now. Please try again.',
@@ -719,10 +724,7 @@ class Gateway extends BaseGateway
                 $e->errorCode() !== '' ? $e->errorCode() : (string) $e->statusCode()
             );
         } catch (\Throwable $e) {
-            Craft::error(
-                sprintf('Unexpected error during Paymos completePurchase for %s: %s', $invoiceId, $e->getMessage()),
-                self::LOG_CATEGORY
-            );
+            Craft::error(sprintf('Unexpected error during Paymos completePurchase for %s: %s', $invoiceId, $this->redactForLog($e->getMessage())), self::LOG_CATEGORY);
 
             return PaymosResponse::failure(
                 'Unable to verify Paymos payment status right now. Please try again.',
@@ -789,10 +791,7 @@ class Gateway extends BaseGateway
 
             return PaymosResponse::processing($refundId, $refund, "Paymos refund initiated ({$status}).");
         } catch (ApiException $e) {
-            Craft::error(
-                sprintf('Paymos API error during refund (%d %s) for %s: %s', $e->statusCode(), $e->errorCode(), $invoiceId, $e->getMessage()),
-                self::LOG_CATEGORY
-            );
+            Craft::error(sprintf('Paymos API error during refund (%d %s) for %s: %s', $e->statusCode(), $e->errorCode(), $invoiceId, $this->redactForLog($e->getMessage())), self::LOG_CATEGORY);
 
             return PaymosResponse::failure(
                 'Unable to initiate Paymos refund right now. Please check the logs for details.',
@@ -801,10 +800,7 @@ class Gateway extends BaseGateway
                 $e->errorCode() !== '' ? $e->errorCode() : (string) $e->statusCode()
             );
         } catch (\Throwable $e) {
-            Craft::error(
-                sprintf('Unexpected error during Paymos refund for %s: %s', $invoiceId, $e->getMessage()),
-                self::LOG_CATEGORY
-            );
+            Craft::error(sprintf('Unexpected error during Paymos refund for %s: %s', $invoiceId, $this->redactForLog($e->getMessage())), self::LOG_CATEGORY);
 
             return PaymosResponse::failure(
                 'Unable to initiate Paymos refund right now. Please check the logs for details.',
@@ -819,31 +815,41 @@ class Gateway extends BaseGateway
     {
         $response = Craft::$app->getResponse();
         $response->format = WebResponse::FORMAT_JSON;
+        $headers = $response->getHeaders();
+        $headers->set('X-Content-Type-Options', 'nosniff');
+        $headers->set('Cache-Control', 'no-store');
 
         $request = Craft::$app->getRequest();
         $rawBody = (string) $request->getRawBody();
         if (strlen($rawBody) > self::MAX_WEBHOOK_BODY_BYTES) {
-            $response->statusCode = 413;
-            $response->data = ['error' => 'Webhook payload too large.'];
-
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                413,
+                'payload_too_large',
+                'Webhook payload exceeds the 1 MiB limit.'
+            );
         }
 
         $secret = trim((string) $this->getWebhookSecret());
         if ($secret === '') {
             Craft::error('Paymos webhook secret is not configured.', self::LOG_CATEGORY);
-            $response->statusCode = 500;
-            $response->data = ['error' => 'Webhook secret is not configured.'];
 
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                500,
+                'webhook_not_configured',
+                'Webhook secret is not configured.'
+            );
         }
 
         $signature = trim((string) $request->getHeaders()->get('X-Webhook-Signature', ''));
         if ($signature === '') {
-            $response->statusCode = 401;
-            $response->data = ['error' => 'Missing Paymos webhook signature.'];
-
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                401,
+                'missing_webhook_signature',
+                'Missing Paymos webhook signature.'
+            );
         }
 
         $eventStore = $this->createEventStore();
@@ -851,14 +857,35 @@ class Gateway extends BaseGateway
             $verifier = new WebhookVerifier($secret, 300);
             $processor = new WebhookEventProcessor($verifier, $eventStore, CraftEventStore::DEFAULT_TTL_SECONDS);
             $now = $this->nowTimestamp();
-            $event = $processor->process($signature, $rawBody, $now);
 
-            if (array_is_list($event) || !isset($event['data']) || !is_array($event['data']) || ($event['data'] !== [] && array_is_list($event['data']))) {
-                $response->statusCode = 400;
-                $response->data = ['error' => 'Invalid Paymos webhook JSON object.'];
-
-                return $response;
+            try {
+                $decoded = $verifier->decodeVerifiedPayload($signature, $rawBody, $now);
+            } catch (SignatureMismatchException|TimestampSkewException) {
+                return $this->webhookProblemResponse(
+                    $response,
+                    401,
+                    'invalid_webhook_signature',
+                    'Invalid Paymos webhook signature or timestamp.'
+                );
+            } catch (\JsonException|\RuntimeException) {
+                return $this->webhookProblemResponse(
+                    $response,
+                    400,
+                    'invalid_webhook_payload',
+                    'Invalid Paymos webhook payload.'
+                );
             }
+
+            if (array_is_list($decoded) || !isset($decoded['data']) || !is_array($decoded['data']) || ($decoded['data'] !== [] && array_is_list($decoded['data']))) {
+                return $this->webhookProblemResponse(
+                    $response,
+                    400,
+                    'invalid_webhook_payload',
+                    'Invalid Paymos webhook JSON object.'
+                );
+            }
+
+            $event = $processor->process($signature, $rawBody, $now);
 
             $eventId = trim((string) $event['event_id']);
             $eventType = strtolower(trim((string) $event['event_type']));
@@ -884,39 +911,28 @@ class Gateway extends BaseGateway
 
             return $response;
         } catch (EventInProgressException) {
-            $response->statusCode = 409;
-            $response->data = ['received' => false, 'status' => 'in_progress'];
-
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                409,
+                'webhook_event_in_progress',
+                'Webhook event is already being processed by another delivery.'
+            );
         } catch (SignatureMismatchException|TimestampSkewException) {
-            $response->statusCode = 401;
-            $response->data = ['error' => 'Invalid Paymos webhook signature or timestamp.'];
-
-            return $response;
-        } catch (\JsonException) {
-            $response->statusCode = 400;
-            $response->data = ['error' => 'Invalid Paymos webhook payload.'];
-
-            return $response;
-        } catch (\RuntimeException $e) {
-            if (str_starts_with($e->getMessage(), 'Webhook ')) {
-                $response->statusCode = 400;
-                $response->data = ['error' => 'Invalid Paymos webhook payload.'];
-
-                return $response;
-            }
-
-            Craft::error(sprintf('Runtime error processing Paymos webhook: %s', $e->getMessage()), self::LOG_CATEGORY);
-            $response->statusCode = 500;
-            $response->data = ['error' => 'Internal error processing Paymos webhook.'];
-
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                401,
+                'invalid_webhook_signature',
+                'Invalid Paymos webhook signature or timestamp.'
+            );
         } catch (\Throwable $e) {
-            Craft::error(sprintf('Unexpected error processing Paymos webhook: %s', $e->getMessage()), self::LOG_CATEGORY);
-            $response->statusCode = 500;
-            $response->data = ['error' => 'Internal error processing Paymos webhook.'];
+            Craft::error(sprintf('Unexpected error processing Paymos webhook: %s', $this->redactForLog($e->getMessage())), self::LOG_CATEGORY);
 
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                500,
+                'internal_error',
+                'Internal error processing Paymos webhook.'
+            );
         } finally {
             $eventStore->releaseAll();
         }
@@ -940,10 +956,12 @@ class Gateway extends BaseGateway
             : '';
 
         if ($invoiceId === '' && $externalOrderId === '') {
-            $response->statusCode = 400;
-            $response->data = ['error' => 'Missing invoice_id and order.external_id in invoice webhook.'];
-
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                400,
+                'invalid_webhook_payload',
+                'Missing invoice_id and order.external_id in invoice webhook.'
+            );
         }
 
         $transactionsService = CommercePlugin::getInstance()->getTransactions();
@@ -954,10 +972,12 @@ class Gateway extends BaseGateway
 
         if ($transaction === null) {
             // 409 asks Paymos to retry in case the webhook raced Craft's redirect transaction commit.
-            $response->statusCode = 409;
-            $response->data = ['received' => false, 'matched' => false];
-
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                409,
+                'transaction_not_found',
+                'Matching Craft Commerce transaction was not found yet; please retry.'
+            );
         }
 
         if (!$this->isOwnedTransaction($transaction)) {
@@ -965,10 +985,13 @@ class Gateway extends BaseGateway
                 sprintf('Rejected Paymos invoice webhook %s: transaction %s belongs to another gateway.', $eventId, (string) $transaction->hash),
                 self::LOG_CATEGORY
             );
-            $response->statusCode = 403;
-            $response->data = ['error' => 'Transaction does not belong to this gateway.'];
 
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                403,
+                'gateway_mismatch',
+                'Transaction does not belong to this gateway.'
+            );
         }
 
         if ($transaction->type !== TransactionRecord::TYPE_PURCHASE) {
@@ -1038,10 +1061,14 @@ class Gateway extends BaseGateway
                 return $response;
             }
 
-            $response->statusCode = 409;
-            $response->data = ['received' => false, 'error' => $reason];
+            $problem = self::mapReverseVerificationProblem($reason);
 
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                409,
+                $problem['code'],
+                $problem['detail']
+            );
         }
 
         $verifiedInvoice = $verification->invoice();
@@ -1081,10 +1108,13 @@ class Gateway extends BaseGateway
                     sprintf('Failed to save Paymos settled child transaction for invoice %s (%s).', $invoiceId, $eventId),
                     self::LOG_CATEGORY
                 );
-                $response->statusCode = 500;
-                $response->data = ['error' => 'Failed to persist Craft Commerce transaction.'];
 
-                return $response;
+                return $this->webhookProblemResponse(
+                    $response,
+                    500,
+                    'transaction_persistence_failed',
+                    'Failed to persist Craft Commerce transaction.'
+                );
             }
 
             $eventStore->commit($eventId);
@@ -1116,10 +1146,13 @@ class Gateway extends BaseGateway
                     sprintf('Failed to save Paymos failed child transaction for invoice %s (%s).', $invoiceId, $eventId),
                     self::LOG_CATEGORY
                 );
-                $response->statusCode = 500;
-                $response->data = ['error' => 'Failed to persist Craft Commerce transaction.'];
 
-                return $response;
+                return $this->webhookProblemResponse(
+                    $response,
+                    500,
+                    'transaction_persistence_failed',
+                    'Failed to persist Craft Commerce transaction.'
+                );
             }
 
             $eventStore->commit($eventId);
@@ -1166,10 +1199,12 @@ class Gateway extends BaseGateway
         $refundExternalOrderId = is_string($data['external_order_id'] ?? null) ? trim($data['external_order_id']) : '';
 
         if ($withdrawalId === '') {
-            $response->statusCode = 400;
-            $response->data = ['error' => 'Missing withdrawal_id in refund webhook.'];
-
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                400,
+                'invalid_webhook_payload',
+                'Missing withdrawal_id in refund webhook.'
+            );
         }
 
         $transactionsService = CommercePlugin::getInstance()->getTransactions();
@@ -1212,10 +1247,12 @@ class Gateway extends BaseGateway
             }
 
             // 409 asks Paymos to retry in case the webhook beat Craft's refund transaction commit.
-            $response->statusCode = 409;
-            $response->data = ['received' => false, 'matched' => false];
-
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                409,
+                'transaction_not_found',
+                'Matching Craft Commerce refund transaction was not found yet; please retry.'
+            );
         }
 
         if (!$this->isOwnedTransaction($refundTx)) {
@@ -1223,10 +1260,13 @@ class Gateway extends BaseGateway
                 sprintf('Rejected Paymos refund webhook %s: refund transaction belongs to another gateway.', $eventId),
                 self::LOG_CATEGORY
             );
-            $response->statusCode = 403;
-            $response->data = ['error' => 'Transaction does not belong to this gateway.'];
 
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                403,
+                'gateway_mismatch',
+                'Transaction does not belong to this gateway.'
+            );
         }
 
         $refundTxRef = trim((string) $refundTx->reference);
@@ -1235,10 +1275,13 @@ class Gateway extends BaseGateway
                 sprintf('Rejected Paymos refund webhook %s: withdrawal_id %s does not match transaction reference %s.', $eventId, $withdrawalId, $refundTxRef),
                 self::LOG_CATEGORY
             );
-            $response->statusCode = 409;
-            $response->data = ['received' => false, 'error' => 'withdrawal_reference_mismatch'];
 
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                409,
+                'withdrawal_reference_mismatch',
+                'Webhook withdrawal_id does not match the refund transaction reference.'
+            );
         }
 
         $purchaseTx = $refundTx->getParent();
@@ -1247,10 +1290,13 @@ class Gateway extends BaseGateway
                 sprintf('Rejected Paymos refund webhook %s: parent purchase transaction belongs to another gateway.', $eventId),
                 self::LOG_CATEGORY
             );
-            $response->statusCode = 403;
-            $response->data = ['error' => 'Parent transaction does not belong to this gateway.'];
 
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                403,
+                'gateway_mismatch',
+                'Parent transaction does not belong to this gateway.'
+            );
         }
 
         $isRewound = ($eventType === 'withdrawal.completion_rewound');
@@ -1274,10 +1320,13 @@ class Gateway extends BaseGateway
             : $invoiceId;
         if ($resolvedInvoiceId === '') {
             Craft::error(sprintf('Paymos refund reverse-verification for %s missing invoice_id.', $withdrawalId), self::LOG_CATEGORY);
-            $response->statusCode = 409;
-            $response->data = ['received' => false, 'error' => 'missing_invoice_id'];
 
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                409,
+                'missing_invoice_id',
+                'Live refund record is missing an invoice_id for verification.'
+            );
         }
 
         $liveInvoice = $client->invoices()->get($resolvedInvoiceId);
@@ -1285,14 +1334,14 @@ class Gateway extends BaseGateway
         try {
             $verifiedRefund = VerifiedRefund::fromApi($liveRefund, $liveInvoice, new \DateTimeImmutable('now'));
         } catch (\UnexpectedValueException $e) {
-            Craft::error(
-                sprintf('Paymos refund evidence invalid for %s: %s', $withdrawalId, $e->getMessage()),
-                self::LOG_CATEGORY
-            );
-            $response->statusCode = 409;
-            $response->data = ['received' => false, 'error' => 'refund_evidence_invalid'];
+            Craft::error(sprintf('Paymos refund evidence invalid for %s: %s', $withdrawalId, $this->redactForLog($e->getMessage())), self::LOG_CATEGORY);
 
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                409,
+                'refund_evidence_invalid',
+                'Live Paymos refund evidence could not be verified.'
+            );
         }
 
         $expectedEnvironment = $config->isSandbox() ? 'sandbox' : 'live';
@@ -1306,10 +1355,13 @@ class Gateway extends BaseGateway
                 sprintf('Paymos refund reverse-verification binding mismatch for %s (%s).', $withdrawalId, $eventId),
                 self::LOG_CATEGORY
             );
-            $response->statusCode = 409;
-            $response->data = ['received' => false, 'error' => 'refund_binding_mismatch'];
 
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                409,
+                'refund_binding_mismatch',
+                'Live Paymos refund does not match this gateway or original invoice.'
+            );
         }
 
         if ($verifiedRefund->mode() !== 'full') {
@@ -1326,22 +1378,28 @@ class Gateway extends BaseGateway
 
         $liveStatus = strtolower(trim($verifiedRefund->status()));
         if ($withdrawalAction === StatusMapper::ACTION_COMPLETED && $liveStatus !== 'completed') {
-            $response->statusCode = 409;
-            $response->data = ['received' => false, 'error' => 'status_mismatch'];
-
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                409,
+                'status_mismatch',
+                'Live Paymos refund status does not match the webhook event.'
+            );
         }
         if ($withdrawalAction === StatusMapper::ACTION_FAILED && $liveStatus !== 'failed') {
-            $response->statusCode = 409;
-            $response->data = ['received' => false, 'error' => 'status_mismatch'];
-
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                409,
+                'status_mismatch',
+                'Live Paymos refund status does not match the webhook event.'
+            );
         }
         if ($withdrawalAction === StatusMapper::ACTION_CANCELLED && $liveStatus !== 'cancelled') {
-            $response->statusCode = 409;
-            $response->data = ['received' => false, 'error' => 'status_mismatch'];
-
-            return $response;
+            return $this->webhookProblemResponse(
+                $response,
+                409,
+                'status_mismatch',
+                'Live Paymos refund status does not match the webhook event.'
+            );
         }
         if ($isRewound && $liveStatus === 'completed') {
             $eventStore->commit($eventId);
@@ -1402,10 +1460,13 @@ class Gateway extends BaseGateway
                     sprintf('Failed to save finalized Paymos refund transaction for %s (%s).', $withdrawalId, $eventId),
                     self::LOG_CATEGORY
                 );
-                $response->statusCode = 500;
-                $response->data = ['error' => 'Failed to persist Craft Commerce refund transaction.'];
 
-                return $response;
+                return $this->webhookProblemResponse(
+                    $response,
+                    500,
+                    'transaction_persistence_failed',
+                    'Failed to persist Craft Commerce refund transaction.'
+                );
             }
 
             $eventStore->commit($eventId);
@@ -1462,10 +1523,13 @@ class Gateway extends BaseGateway
                     sprintf('Failed to save failed Paymos refund transaction for %s (%s).', $withdrawalId, $eventId),
                     self::LOG_CATEGORY
                 );
-                $response->statusCode = 500;
-                $response->data = ['error' => 'Failed to persist Craft Commerce refund transaction.'];
 
-                return $response;
+                return $this->webhookProblemResponse(
+                    $response,
+                    500,
+                    'transaction_persistence_failed',
+                    'Failed to persist Craft Commerce refund transaction.'
+                );
             }
 
             $eventStore->commit($eventId);
@@ -1818,6 +1882,113 @@ class Gateway extends BaseGateway
         $clock = $this->createClock();
 
         return $clock !== null ? (int) $clock() : null;
+    }
+
+    /**
+     * Build a canonical Paymos RFC 9457 ProblemDetails webhook HTTP error response
+     * (`application/problem+json; charset=utf-8`).
+     *
+     * Uses `Response::FORMAT_RAW` with an explicitly JSON-encoded `$content` string and
+     * `$data = null` so Craft/Yii2's `JsonResponseFormatter` never overwrites the
+     * `Content-Type` header back to `application/json`.
+     */
+    private function webhookProblemResponse(
+        WebResponse $response,
+        int $status,
+        string $code,
+        string $detail,
+        ?string $title = null
+    ): WebResponse {
+        $resolvedTitle = $title ?? (self::HTTP_STATUS_TITLES[$status] ?? 'Internal Server Error');
+        $body = [
+            'type' => self::PROBLEM_TYPE_BASE . $code,
+            'title' => $resolvedTitle,
+            'status' => $status,
+            'detail' => $detail,
+            'code' => $code,
+        ];
+
+        $response->statusCode = $status;
+        $response->format = WebResponse::FORMAT_RAW;
+        $response->data = null;
+        $response->content = json_encode($body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+
+        $headers = $response->getHeaders();
+        $headers->set('Content-Type', self::PROBLEM_CONTENT_TYPE);
+        $headers->set('X-Content-Type-Options', 'nosniff');
+        $headers->set('Cache-Control', 'no-store');
+
+        return $response;
+    }
+
+    /**
+     * Map an InvoiceReverseVerifier failure reason to a static allowlisted RFC 9457
+     * `(code, detail)` pair so raw internal reason strings are never echoed over HTTP.
+     *
+     * @return array{code: string, detail: string}
+     */
+    private static function mapReverseVerificationProblem(string $reason): array
+    {
+        return match ($reason) {
+            'environment_mismatch' => [
+                'code' => 'environment_mismatch',
+                'detail' => 'Invoice environment does not match this gateway configuration.',
+            ],
+            'project_mismatch' => [
+                'code' => 'project_mismatch',
+                'detail' => 'Invoice project does not match this gateway configuration.',
+            ],
+            'invoice_mismatch' => [
+                'code' => 'invoice_mismatch',
+                'detail' => 'Invoice identifier could not be verified against the Paymos API.',
+            ],
+            'external_order_mismatch' => [
+                'code' => 'external_order_mismatch',
+                'detail' => 'Invoice order reference does not match the Craft Commerce transaction.',
+            ],
+            'status_mismatch', 'event_type_status_mismatch' => [
+                'code' => 'status_mismatch',
+                'detail' => 'Live invoice status does not match the webhook event.',
+            ],
+            default => [
+                'code' => 'invoice_verification_failed',
+                'detail' => 'Live Paymos invoice reverse-verification failed.',
+            ],
+        };
+    }
+
+    /**
+     * Sanitize control characters and redact configured secrets, Paymos secret
+     * prefixes, and HMAC-SHA256 Authorization headers before writing to logs.
+     */
+    private function redactForLog(string $message): string
+    {
+        $sanitized = preg_replace('/[\r\n\0]+/', ' ', $message);
+        $sanitized = is_string($sanitized) ? $sanitized : '';
+
+        foreach ([$this->getApiSecret(), $this->getWebhookSecret()] as $secret) {
+            if ($secret !== null && trim($secret) !== '') {
+                $sanitized = str_replace(trim($secret), '[REDACTED]', $sanitized);
+            }
+        }
+
+        $sanitized = (string) preg_replace(
+            '/(?:sk_live_|sk_test_|whsec_)[A-Za-z0-9._-]+/',
+            '[REDACTED]',
+            $sanitized
+        );
+        $sanitized = (string) preg_replace(
+            '/\bHMAC-SHA256\s+[^\s,;"\']+/i',
+            'HMAC-SHA256 [REDACTED]',
+            $sanitized
+        );
+
+        $sanitized = trim($sanitized);
+        if (strlen($sanitized) > self::MAX_LOG_MESSAGE_LENGTH) {
+            $sanitized = substr($sanitized, 0, self::MAX_LOG_MESSAGE_LENGTH) . '...';
+        }
+
+        return $sanitized;
     }
 
     private static function parseEnvString(?string $value, bool $parse): ?string
