@@ -60,6 +60,7 @@ class Gateway extends BaseGateway
         409 => 'Conflict',
         413 => 'Payload Too Large',
         500 => 'Internal Server Error',
+        503 => 'Service Unavailable',
     ];
 
     private ?string $_apiKey = null;
@@ -255,6 +256,17 @@ class Gateway extends BaseGateway
         $trimmed = trim($value);
         if (strlen($trimmed) > 512 || preg_match('/[\x00-\x1F\x7F]/', $trimmed) === 1 || !str_starts_with($trimmed, 'whsec_')) {
             $this->addError($attribute, Craft::t('paymos-commerce', 'Webhook Secret must start with whsec_.'));
+
+            return;
+        }
+
+        $apiKey = trim((string) $this->getApiKey());
+        if (!self::isWebhookSecretCompatibleWithApiKey($trimmed, $apiKey)) {
+            if (str_starts_with($apiKey, 'pk_live_')) {
+                $this->addError($attribute, Craft::t('paymos-commerce', 'Production API Key (pk_live_*) cannot be paired with a Sandbox Webhook Secret (whsec_test_*).'));
+            } else {
+                $this->addError($attribute, Craft::t('paymos-commerce', 'Sandbox API Key (pk_test_*) cannot be paired with a Production Webhook Secret (whsec_live_*).'));
+            }
         }
     }
 
@@ -885,6 +897,17 @@ class Gateway extends BaseGateway
                 );
             }
 
+            if (!self::isWebhookSecretCompatibleWithApiKey($secret, trim((string) $this->getApiKey()))) {
+                Craft::error('Paymos webhook secret environment prefix does not match configured API key.', self::LOG_CATEGORY);
+
+                return $this->webhookProblemResponse(
+                    $response,
+                    500,
+                    'webhook_environment_mismatch',
+                    'Webhook secret environment does not match configured API key.'
+                );
+            }
+
             $event = $processor->process($signature, $rawBody, $now);
 
             $eventId = trim((string) $event['event_id']);
@@ -971,6 +994,28 @@ class Gateway extends BaseGateway
         }
 
         if ($transaction === null) {
+            $configuredProjectId = trim((string) $this->getProjectId());
+            $webhookProjectId = is_string($data['project_id'] ?? null) ? trim($data['project_id']) : '';
+            $isForeignProject = $configuredProjectId !== ''
+                && $webhookProjectId !== ''
+                && $webhookProjectId !== $configuredProjectId;
+
+            if ($isForeignProject || !self::isPotentialCraftTransactionHash($externalOrderId)) {
+                Craft::info(
+                    sprintf(
+                        'Ignoring foreign Paymos invoice webhook %s (%s); no local Craft Commerce transaction matched.',
+                        $eventId,
+                        $invoiceId !== '' ? $invoiceId : $externalOrderId
+                    ),
+                    self::LOG_CATEGORY
+                );
+                $eventStore->commit($eventId);
+                $response->statusCode = 200;
+                $response->data = ['received' => true, 'outcome' => 'ignored_foreign_invoice'];
+
+                return $response;
+            }
+
             // 409 asks Paymos to retry in case the webhook raced Craft's redirect transaction commit.
             return $this->webhookProblemResponse(
                 $response,
@@ -1045,7 +1090,51 @@ class Gateway extends BaseGateway
             $expected['invoice_id'] = trim((string) $transaction->reference);
         }
 
-        $verification = (new InvoiceReverseVerifier($client))->verify(new WebhookEvent($event), $expected);
+        try {
+            $verification = (new InvoiceReverseVerifier($client))->verify(new WebhookEvent($event), $expected);
+        } catch (ApiException $e) {
+            if (self::isNonTransientClientError($e)) {
+                Craft::warning(
+                    sprintf(
+                        'Paymos invoice webhook %s reverse-verification failed permanently (HTTP %d %s) for invoice %s; manual merchant review required.',
+                        $eventId,
+                        $e->statusCode(),
+                        $e->errorCode(),
+                        $invoiceId
+                    ),
+                    self::LOG_CATEGORY
+                );
+                $eventStore->commit($eventId);
+                $response->statusCode = 200;
+                $response->data = [
+                    'received' => true,
+                    'outcome' => 'manual_review',
+                    'status' => 'reverse_verification_4xx_manual_review',
+                ];
+
+                return $response;
+            }
+
+            Craft::error(
+                sprintf(
+                    'Paymos invoice webhook %s reverse-verification temporarily failed (HTTP %d %s) for invoice %s: %s',
+                    $eventId,
+                    $e->statusCode(),
+                    $e->errorCode(),
+                    $invoiceId,
+                    $this->redactForLog($e->getMessage())
+                ),
+                self::LOG_CATEGORY
+            );
+
+            return $this->webhookProblemResponse(
+                $response,
+                503,
+                'reverse_verification_unavailable',
+                'Paymos verification is temporarily unavailable; please retry.'
+            );
+        }
+
         if (!$verification->isVerified()) {
             $reason = $verification->reason();
             Craft::error(
@@ -1057,6 +1146,27 @@ class Gateway extends BaseGateway
                 $eventStore->commit($eventId);
                 $response->statusCode = 200;
                 $response->data = ['received' => true, 'status' => 'amount_mismatch_manual_review'];
+
+                return $response;
+            }
+
+            if (in_array($reason, ['environment_mismatch', 'project_mismatch', 'invoice_mismatch', 'external_order_mismatch'], true)) {
+                Craft::warning(
+                    sprintf(
+                        'Paymos invoice webhook %s reverse-verification permanent mismatch (%s) for invoice %s; manual merchant review required.',
+                        $eventId,
+                        $reason,
+                        $invoiceId
+                    ),
+                    self::LOG_CATEGORY
+                );
+                $eventStore->commit($eventId);
+                $response->statusCode = 200;
+                $response->data = [
+                    'received' => true,
+                    'outcome' => 'manual_review',
+                    'status' => $reason . '_manual_review',
+                ];
 
                 return $response;
             }
@@ -1086,6 +1196,33 @@ class Gateway extends BaseGateway
         }
 
         if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
+            $order = $transaction->getOrder();
+            $isFailedTx = $transaction->status === TransactionRecord::STATUS_FAILED
+                || $this->hasExistingFailedChild($transaction, '');
+            $isCancelledOrder = $order !== null && $order->dateCancelled !== null;
+
+            if ($isFailedTx || $isCancelledOrder) {
+                $reason = $isCancelledOrder ? 'cancelled_order' : 'failed_transaction';
+                Craft::warning(
+                    sprintf(
+                        'Blocked Paymos settlement for invoice %s (transaction %s) because local state is %s; manual merchant review required.',
+                        $invoiceId,
+                        (string) $transaction->hash,
+                        $reason
+                    ),
+                    self::LOG_CATEGORY
+                );
+                $eventStore->commit($eventId);
+                $response->statusCode = 200;
+                $response->data = [
+                    'received' => true,
+                    'outcome' => 'manual_review',
+                    'status' => $isCancelledOrder ? 'order_cancelled_manual_review' : 'transaction_failed_manual_review',
+                ];
+
+                return $response;
+            }
+
             $amountMismatch = $this->verifyLiveOrderAmount($transaction, $verifiedInvoice, $data);
             if ($amountMismatch !== null) {
                 Craft::error($amountMismatch, self::LOG_CATEGORY);
@@ -1126,10 +1263,20 @@ class Gateway extends BaseGateway
 
         if ($action === StatusMapper::ACTION_FAIL_ORDER || $action === StatusMapper::ACTION_CANCEL_ORDER) {
             $resolvedRef = $invoiceId !== '' ? $invoiceId : (string) $transaction->reference;
-            if ($this->hasExistingFailedChild($transaction, $resolvedRef)) {
+            $order = $transaction->getOrder();
+            $isCancelledOrder = $order !== null && $order->dateCancelled !== null;
+            if (
+                $transaction->status === TransactionRecord::STATUS_FAILED
+                || $this->hasExistingFailedChild($transaction, $resolvedRef)
+                || $this->hasExistingFailedChild($transaction, '')
+                || $isCancelledOrder
+            ) {
                 $eventStore->commit($eventId);
                 $response->statusCode = 200;
-                $response->data = ['received' => true, 'status' => 'already_failed'];
+                $response->data = [
+                    'received' => true,
+                    'status' => $isCancelledOrder ? 'order_cancelled' : 'already_failed',
+                ];
 
                 return $response;
             }
@@ -1210,28 +1357,107 @@ class Gateway extends BaseGateway
         $transactionsService = CommercePlugin::getInstance()->getTransactions();
         $refundTx = $this->findRefundTransaction($transactionsService, $withdrawalId, $refundExternalOrderId, $invoiceId);
         if ($refundTx === null) {
-            // Dashboard/API-initiated overpayment refunds have no Craft TYPE_REFUND child;
-            // reverse-verify before acknowledging so Craft orders stay paid without retry storms.
-            if (strtolower(trim((string) ($data['mode'] ?? ''))) === 'overpayment') {
-                $config = $this->createClientConfig();
-                $client = $this->createClientFromConfig($config);
+            $localPurchaseTx = $invoiceId !== '' ? $transactionsService->getTransactionByReference($invoiceId) : null;
+            $ownsLocalInvoice = $localPurchaseTx !== null
+                && $localPurchaseTx->type === TransactionRecord::TYPE_PURCHASE
+                && $this->isOwnedTransaction($localPurchaseTx);
+            $isCraftRefundKey = $refundExternalOrderId !== ''
+                && str_starts_with($refundExternalOrderId, 'craft_refund_');
+
+            if (!$ownsLocalInvoice && !$isCraftRefundKey) {
+                Craft::info(
+                    sprintf(
+                        'Ignoring foreign Paymos refund webhook %s (%s); no local Craft Commerce invoice or craft_refund_ reference matched.',
+                        $eventId,
+                        $withdrawalId
+                    ),
+                    self::LOG_CATEGORY
+                );
+                $eventStore->commit($eventId);
+                $response->statusCode = 200;
+                $response->data = ['received' => true, 'outcome' => 'ignored_foreign_refund'];
+
+                return $response;
+            }
+
+            // Genuine Craft refund commit race (craft_refund_* key, non-overpayment) -> retryable 409.
+            $webhookMode = strtolower(trim((string) ($data['mode'] ?? '')));
+            if ($isCraftRefundKey && $webhookMode !== 'overpayment') {
+                return $this->webhookProblemResponse(
+                    $response,
+                    409,
+                    'transaction_not_found',
+                    'Matching Craft Commerce refund transaction was not found yet; please retry.'
+                );
+            }
+
+            // Dashboard/API-initiated refunds (both overpayment and non-craft_refund_ full refunds)
+            // have no Craft TYPE_REFUND child; reverse-verify and acknowledge with HTTP 200 + dedup
+            // commit so Craft avoids 16-hour retry storms.
+            $config = $this->createClientConfig();
+            $client = $this->createClientFromConfig($config);
+            try {
                 $liveRefund = $client->refunds()->get($withdrawalId);
                 $resolvedInvoiceId = is_string($liveRefund['invoice_id'] ?? null) && trim($liveRefund['invoice_id']) !== ''
                     ? trim($liveRefund['invoice_id'])
                     : $invoiceId;
-                if ($resolvedInvoiceId !== '') {
-                    $liveInvoice = $client->invoices()->get($resolvedInvoiceId);
-                    try {
-                        $verifiedOverpayment = VerifiedRefund::fromApi($liveRefund, $liveInvoice, new \DateTimeImmutable('now'));
-                        $expectedEnvironment = $config->isSandbox() ? 'sandbox' : 'live';
-                        if (
-                            $verifiedOverpayment->withdrawalId() === $withdrawalId
-                            && $verifiedOverpayment->projectId() === trim((string) $this->getProjectId())
-                            && $verifiedOverpayment->environment() === $expectedEnvironment
-                            && $verifiedOverpayment->mode() !== 'full'
-                        ) {
+                $liveInvoice = $resolvedInvoiceId !== '' ? $client->invoices()->get($resolvedInvoiceId) : null;
+            } catch (ApiException $e) {
+                if (self::isNonTransientClientError($e)) {
+                    Craft::warning(
+                        sprintf(
+                            'Paymos external refund webhook %s reverse-verification failed permanently (HTTP %d %s) for withdrawal %s; manual merchant review required.',
+                            $eventId,
+                            $e->statusCode(),
+                            $e->errorCode(),
+                            $withdrawalId
+                        ),
+                        self::LOG_CATEGORY
+                    );
+                    $eventStore->commit($eventId);
+                    $response->statusCode = 200;
+                    $response->data = [
+                        'received' => true,
+                        'outcome' => 'manual_review',
+                        'status' => 'reverse_verification_4xx_manual_review',
+                    ];
+
+                    return $response;
+                }
+
+                Craft::error(
+                    sprintf(
+                        'Paymos external refund webhook %s reverse-verification temporarily failed (HTTP %d %s) for withdrawal %s: %s',
+                        $eventId,
+                        $e->statusCode(),
+                        $e->errorCode(),
+                        $withdrawalId,
+                        $this->redactForLog($e->getMessage())
+                    ),
+                    self::LOG_CATEGORY
+                );
+
+                return $this->webhookProblemResponse(
+                    $response,
+                    503,
+                    'reverse_verification_unavailable',
+                    'Paymos verification is temporarily unavailable; please retry.'
+                );
+            }
+
+            if ($liveInvoice !== null) {
+                try {
+                    $verifiedExternal = VerifiedRefund::fromApi($liveRefund, $liveInvoice, new \DateTimeImmutable('now'));
+                    $expectedEnvironment = $config->isSandbox() ? 'sandbox' : 'live';
+                    $matchesGateway = $verifiedExternal->withdrawalId() === $withdrawalId
+                        && $verifiedExternal->projectId() === trim((string) $this->getProjectId())
+                        && $verifiedExternal->environment() === $expectedEnvironment
+                        && ($localPurchaseTx === null || trim((string) $localPurchaseTx->reference) === '' || $verifiedExternal->invoiceId() === trim((string) $localPurchaseTx->reference));
+
+                    if ($matchesGateway) {
+                        if ($verifiedExternal->mode() !== 'full') {
                             Craft::info(
-                                sprintf('Ignoring %s Paymos refund webhook %s (%s); Craft order remains paid.', $verifiedOverpayment->mode(), $eventId, $withdrawalId),
+                                sprintf('Ignoring %s Paymos refund webhook %s (%s); Craft order remains paid.', $verifiedExternal->mode(), $eventId, $withdrawalId),
                                 self::LOG_CATEGORY
                             );
                             $eventStore->commit($eventId);
@@ -1240,19 +1466,43 @@ class Gateway extends BaseGateway
 
                             return $response;
                         }
-                    } catch (\UnexpectedValueException) {
-                        // Fall through to 409 below.
+
+                        Craft::warning(
+                            sprintf(
+                                'Observed external Dashboard/API full Paymos refund %s (%s) for invoice %s; manual merchant review required.',
+                                $eventId,
+                                $withdrawalId,
+                                $verifiedExternal->invoiceId()
+                            ),
+                            self::LOG_CATEGORY
+                        );
+                        $eventStore->commit($eventId);
+                        $response->statusCode = 200;
+                        $response->data = ['received' => true, 'outcome' => 'observed_external_refund'];
+
+                        return $response;
                     }
+                } catch (\UnexpectedValueException $e) {
+                    Craft::warning(
+                        sprintf('Paymos external refund evidence invalid for %s (%s); manual merchant review required: %s', $withdrawalId, $eventId, $this->redactForLog($e->getMessage())),
+                        self::LOG_CATEGORY
+                    );
                 }
             }
 
-            // 409 asks Paymos to retry in case the webhook beat Craft's refund transaction commit.
-            return $this->webhookProblemResponse(
-                $response,
-                409,
-                'transaction_not_found',
-                'Matching Craft Commerce refund transaction was not found yet; please retry.'
+            Craft::warning(
+                sprintf('External Paymos refund webhook %s (%s) could not be verified cleanly; manual merchant review required.', $eventId, $withdrawalId),
+                self::LOG_CATEGORY
             );
+            $eventStore->commit($eventId);
+            $response->statusCode = 200;
+            $response->data = [
+                'received' => true,
+                'outcome' => 'manual_review',
+                'status' => 'external_refund_manual_review',
+            ];
+
+            return $response;
         }
 
         if (!$this->isOwnedTransaction($refundTx)) {
@@ -1314,22 +1564,65 @@ class Gateway extends BaseGateway
         $config = $this->createClientConfig();
         $client = $this->createClientFromConfig($config);
 
-        $liveRefund = $client->refunds()->get($withdrawalId);
-        $resolvedInvoiceId = is_string($liveRefund['invoice_id'] ?? null) && trim($liveRefund['invoice_id']) !== ''
-            ? trim($liveRefund['invoice_id'])
-            : $invoiceId;
-        if ($resolvedInvoiceId === '') {
-            Craft::error(sprintf('Paymos refund reverse-verification for %s missing invoice_id.', $withdrawalId), self::LOG_CATEGORY);
+        try {
+            $liveRefund = $client->refunds()->get($withdrawalId);
+            $resolvedInvoiceId = is_string($liveRefund['invoice_id'] ?? null) && trim($liveRefund['invoice_id']) !== ''
+                ? trim($liveRefund['invoice_id'])
+                : $invoiceId;
+            if ($resolvedInvoiceId === '') {
+                Craft::error(sprintf('Paymos refund reverse-verification for %s missing invoice_id.', $withdrawalId), self::LOG_CATEGORY);
+
+                return $this->webhookProblemResponse(
+                    $response,
+                    409,
+                    'missing_invoice_id',
+                    'Live refund record is missing an invoice_id for verification.'
+                );
+            }
+
+            $liveInvoice = $client->invoices()->get($resolvedInvoiceId);
+        } catch (ApiException $e) {
+            if (self::isNonTransientClientError($e)) {
+                Craft::warning(
+                    sprintf(
+                        'Paymos refund webhook %s reverse-verification failed permanently (HTTP %d %s) for withdrawal %s; manual merchant review required.',
+                        $eventId,
+                        $e->statusCode(),
+                        $e->errorCode(),
+                        $withdrawalId
+                    ),
+                    self::LOG_CATEGORY
+                );
+                $eventStore->commit($eventId);
+                $response->statusCode = 200;
+                $response->data = [
+                    'received' => true,
+                    'outcome' => 'manual_review',
+                    'status' => 'reverse_verification_4xx_manual_review',
+                ];
+
+                return $response;
+            }
+
+            Craft::error(
+                sprintf(
+                    'Paymos refund webhook %s reverse-verification temporarily failed (HTTP %d %s) for withdrawal %s: %s',
+                    $eventId,
+                    $e->statusCode(),
+                    $e->errorCode(),
+                    $withdrawalId,
+                    $this->redactForLog($e->getMessage())
+                ),
+                self::LOG_CATEGORY
+            );
 
             return $this->webhookProblemResponse(
                 $response,
-                409,
-                'missing_invoice_id',
-                'Live refund record is missing an invoice_id for verification.'
+                503,
+                'reverse_verification_unavailable',
+                'Paymos verification is temporarily unavailable; please retry.'
             );
         }
-
-        $liveInvoice = $client->invoices()->get($resolvedInvoiceId);
 
         try {
             $verifiedRefund = VerifiedRefund::fromApi($liveRefund, $liveInvoice, new \DateTimeImmutable('now'));
@@ -1840,6 +2133,9 @@ class Gateway extends BaseGateway
 
         $environment = str_starts_with($apiKey, 'pk_test_') ? 'sandbox' : 'live';
         $webhookSecret = trim((string) $this->getWebhookSecret());
+        if ($webhookSecret !== '' && !self::isWebhookSecretCompatibleWithApiKey($webhookSecret, $apiKey)) {
+            throw new \InvalidArgumentException('Paymos webhook secret environment prefix does not match API key environment.');
+        }
 
         CredentialSet::normalizeEnvironment($environment, [
             'api_key' => $apiKey,
@@ -1989,6 +2285,49 @@ class Gateway extends BaseGateway
         }
 
         return $sanitized;
+    }
+
+    private static function isNonTransientClientError(ApiException $e): bool
+    {
+        $status = $e->statusCode();
+
+        return $status >= 400 && $status < 500 && $status !== 408 && $status !== 429;
+    }
+
+    private static function isWebhookSecretCompatibleWithApiKey(string $webhookSecret, string $apiKey): bool
+    {
+        if ($webhookSecret === '' || $apiKey === '') {
+            return true;
+        }
+
+        $secretEnv = str_starts_with($webhookSecret, 'whsec_live_')
+            ? 'live'
+            : (str_starts_with($webhookSecret, 'whsec_test_') ? 'sandbox' : null);
+        if ($secretEnv === null) {
+            return true;
+        }
+
+        $keyEnv = str_starts_with($apiKey, 'pk_live_')
+            ? 'live'
+            : (str_starts_with($apiKey, 'pk_test_') ? 'sandbox' : null);
+        if ($keyEnv === null) {
+            return true;
+        }
+
+        return $secretEnv === $keyEnv;
+    }
+
+    private static function isPotentialCraftTransactionHash(string $externalOrderId): bool
+    {
+        if ($externalOrderId === '') {
+            return true;
+        }
+
+        if (preg_match('/\A(?:craft_refund_|refund[-_]|nop[-_]|woo[-_]|wc[-_]|bagisto[-_]|bag[-_]|spree[-_]|pretix[-_]|whmcs[-_]|hostbill[-_]|clientexec[-_]|wisecp[-_]|billmanager[-_]|givewp[-_]|learnpress[-_]|lp[-_]|odoo[-_]|medusa[-_]|paymenter[-_]|foss[-_]|hikashop[-_]|shopify[-_]|foreign[-_]|other[-_]|external[-_]|dash[-_]|dashboard[-_])/i', $externalOrderId) === 1) {
+            return false;
+        }
+
+        return preg_match('/\A(?:[A-Za-z0-9_-]{32}|tx_[A-Za-z0-9_-]{1,125}|hash_[A-Za-z0-9_-]{1,123})\z/', $externalOrderId) === 1;
     }
 
     private static function parseEnvString(?string $value, bool $parse): ?string

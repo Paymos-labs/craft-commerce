@@ -462,6 +462,7 @@ namespace craft\commerce\elements {
             public string|int|float $totalPrice = 0;
             public string|int|float|null $outstandingBalance = null;
             public string|int|float|null $paymentAmount = null;
+            public ?\DateTimeInterface $dateCancelled = null;
             public int $paidInfoUpdateCalls = 0;
 
             /** @var list<\craft\commerce\models\LineItem> */
