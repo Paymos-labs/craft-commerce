@@ -772,6 +772,142 @@ class Gateway extends BaseGateway
                 );
             }
 
+            $parentCurrency = null;
+            $parentAmount = null;
+            if ($parent !== null) {
+                $refundCurrency = strtoupper(trim((string) $transaction->paymentCurrency));
+                $parentCurrency = strtoupper(trim((string) $parent->paymentCurrency));
+                if ($refundCurrency === '' || $parentCurrency === '' || $refundCurrency !== $parentCurrency) {
+                    Craft::warning(
+                        sprintf('Refused Paymos refund for invoice %s: currency mismatch (%s vs %s).', $invoiceId, $refundCurrency, $parentCurrency),
+                        self::LOG_CATEGORY
+                    );
+
+                    return PaymosResponse::failure(
+                        'Refund currency must match the original transaction currency.',
+                        $invoiceId,
+                        [],
+                        'currency_mismatch'
+                    );
+                }
+
+                $decimals = $this->resolveCurrencyDecimals($parentCurrency);
+                $refundAmount = self::normalizeStrictPositiveDecimal($transaction->paymentAmount, $decimals);
+                $parentAmount = self::normalizeStrictPositiveDecimal($parent->paymentAmount, $decimals);
+                if ($refundAmount === null || $parentAmount === null || !AmountGuard::amountsEqual($refundAmount, $parentAmount)) {
+                    Craft::warning(
+                        sprintf(
+                            'Refused Paymos refund for invoice %s: partial or mismatched refund amount (%s vs %s %s).',
+                            $invoiceId,
+                            $refundAmount ?? 'invalid',
+                            $parentAmount ?? 'invalid',
+                            $parentCurrency
+                        ),
+                        self::LOG_CATEGORY
+                    );
+
+                    return PaymosResponse::failure(
+                        'Paymos only supports full refunds matching the original transaction amount.',
+                        $invoiceId,
+                        [],
+                        'amount_mismatch'
+                    );
+                }
+            }
+
+            $config = $this->createClientConfig();
+            $client = $this->createClientFromConfig($config);
+            $expectedIsTest = $config->isSandbox();
+            $configuredProjectId = trim((string) $this->getProjectId());
+
+            $invoice = $client->invoices()->get($invoiceId);
+
+            if (array_key_exists('invoice_id', $invoice) && (!is_string($invoice['invoice_id']) || trim($invoice['invoice_id']) !== $invoiceId)) {
+                Craft::error(sprintf('Refused Paymos refund: live invoice_id mismatch for %s.', $invoiceId), self::LOG_CATEGORY);
+
+                return PaymosResponse::failure(
+                    'Live Paymos invoice identifier does not match the transaction.',
+                    $invoiceId,
+                    [],
+                    'invoice_mismatch'
+                );
+            }
+
+            if (!array_key_exists('is_test', $invoice) || !is_bool($invoice['is_test']) || $invoice['is_test'] !== $expectedIsTest) {
+                Craft::error(
+                    sprintf('Refused Paymos refund for invoice %s: live invoice environment mismatch (expected is_test=%s).', $invoiceId, $expectedIsTest ? 'true' : 'false'),
+                    self::LOG_CATEGORY
+                );
+
+                return PaymosResponse::failure(
+                    'Invoice environment does not match this Paymos gateway configuration.',
+                    $invoiceId,
+                    [],
+                    'environment_mismatch'
+                );
+            }
+
+            if ($configuredProjectId !== '') {
+                $invoiceProjectId = is_string($invoice['project_id'] ?? null) ? trim($invoice['project_id']) : '';
+                if ($invoiceProjectId === '' || $invoiceProjectId !== $configuredProjectId) {
+                    Craft::error(sprintf('Refused Paymos refund for invoice %s: live invoice project_id mismatch.', $invoiceId), self::LOG_CATEGORY);
+
+                    return PaymosResponse::failure(
+                        'Invoice project does not match this Paymos gateway configuration.',
+                        $invoiceId,
+                        [],
+                        'project_mismatch'
+                    );
+                }
+            }
+
+            $invoiceStatus = strtolower(trim((string) ($invoice['status'] ?? '')));
+            if ($invoiceStatus !== 'paid') {
+                $errorCode = $invoiceStatus === 'paid_over' ? 'overpayment_refund_unsupported' : 'invoice_not_refundable';
+                Craft::warning(
+                    sprintf('Refused Paymos full refund for invoice %s: live status is "%s" (requires "paid").', $invoiceId, $invoiceStatus !== '' ? $invoiceStatus : 'unknown'),
+                    self::LOG_CATEGORY
+                );
+
+                return PaymosResponse::failure(
+                    $invoiceStatus === 'paid_over'
+                        ? 'Overpaid invoices cannot be refunded in full mode from Craft Commerce; process the refund in the Paymos Dashboard.'
+                        : 'Paymos invoice is not in a refundable paid state.',
+                    $invoiceId,
+                    [],
+                    $errorCode
+                );
+            }
+
+            if ($parent !== null && $parentAmount !== null && $parentCurrency !== null && is_array($invoice['order'] ?? null)) {
+                if (array_key_exists('currency', $invoice['order'])) {
+                    $invoiceCurrency = is_string($invoice['order']['currency']) ? strtoupper(trim($invoice['order']['currency'])) : '';
+                    if ($invoiceCurrency === '' || $invoiceCurrency !== $parentCurrency) {
+                        Craft::warning(sprintf('Refused Paymos refund for invoice %s: live invoice currency mismatch.', $invoiceId), self::LOG_CATEGORY);
+
+                        return PaymosResponse::failure(
+                            'Live Paymos invoice currency does not match the original transaction.',
+                            $invoiceId,
+                            [],
+                            'currency_mismatch'
+                        );
+                    }
+                }
+                if (array_key_exists('amount', $invoice['order'])) {
+                    $invoiceOrderAmount = is_scalar($invoice['order']['amount']) ? (string) $invoice['order']['amount'] : '';
+                    if (!AmountGuard::amountsEqual($invoiceOrderAmount, $parentAmount)) {
+                        Craft::warning(sprintf('Refused Paymos refund for invoice %s: live invoice amount mismatch.', $invoiceId), self::LOG_CATEGORY);
+
+                        return PaymosResponse::failure(
+                            'Live Paymos invoice amount does not match the original transaction.',
+                            $invoiceId,
+                            [],
+                            'amount_mismatch'
+                        );
+                    }
+                }
+            }
+
             // Full-only refund: attempt 0 uses craft_refund_{parentHash} so timeout retries reuse
             // the exact same key; retries after confirmed failed/cancelled withdrawals increment
             // to craft_refund_{parentHash}_r{attempt} so Paymos creates a new withdrawal.
@@ -779,7 +915,7 @@ class Gateway extends BaseGateway
             $retryAttempt = $this->countConfirmedFailedRefundWithdrawals($parent, $invoiceId);
             $externalOrderId = PaymosMapper::buildRefundExternalOrderId($parentHash, $retryAttempt);
 
-            $refund = $this->createClient()->refunds()->create($invoiceId, 'full', $externalOrderId);
+            $refund = $client->refunds()->create($invoiceId, 'full', $externalOrderId);
 
             $refundId = is_string($refund['withdrawal_id'] ?? null) ? trim($refund['withdrawal_id']) : '';
             if ($refundId === '') {
@@ -791,6 +927,48 @@ class Gateway extends BaseGateway
                     [],
                     'invalid_refund_response'
                 );
+            }
+
+            if (!array_key_exists('is_test', $refund) || !is_bool($refund['is_test']) || $refund['is_test'] !== $expectedIsTest) {
+                Craft::error(
+                    sprintf('Paymos refund create response for %s has missing or mismatched is_test (expected %s).', $invoiceId, $expectedIsTest ? 'true' : 'false'),
+                    self::LOG_CATEGORY
+                );
+
+                return PaymosResponse::failure(
+                    'Paymos returned a refund response for a different environment.',
+                    $refundId,
+                    [],
+                    'environment_mismatch'
+                );
+            }
+
+            if (array_key_exists('project_id', $refund) && $configuredProjectId !== '') {
+                $refundProjectId = is_string($refund['project_id']) ? trim($refund['project_id']) : '';
+                if ($refundProjectId === '' || $refundProjectId !== $configuredProjectId) {
+                    Craft::error(sprintf('Paymos refund create response for %s has mismatched project_id.', $invoiceId), self::LOG_CATEGORY);
+
+                    return PaymosResponse::failure(
+                        'Paymos returned a refund response for a different project.',
+                        $refundId,
+                        [],
+                        'project_mismatch'
+                    );
+                }
+            }
+
+            if (array_key_exists('invoice_id', $refund)) {
+                $refundInvoiceId = is_string($refund['invoice_id']) ? trim($refund['invoice_id']) : '';
+                if ($refundInvoiceId === '' || $refundInvoiceId !== $invoiceId) {
+                    Craft::error(sprintf('Paymos refund create response for %s has mismatched invoice_id.', $invoiceId), self::LOG_CATEGORY);
+
+                    return PaymosResponse::failure(
+                        'Paymos returned a refund response for a different invoice.',
+                        $refundId,
+                        [],
+                        'invoice_mismatch'
+                    );
+                }
             }
 
             $status = strtolower(trim((string) ($refund['status'] ?? 'created')));
@@ -2328,6 +2506,41 @@ class Gateway extends BaseGateway
         }
 
         return preg_match('/\A(?:[A-Za-z0-9_-]{32}|tx_[A-Za-z0-9_-]{1,125}|hash_[A-Za-z0-9_-]{1,123})\z/', $externalOrderId) === 1;
+    }
+
+    private static function normalizeStrictPositiveDecimal(mixed $amount, int $decimals): ?string
+    {
+        if (is_int($amount)) {
+            return $amount > 0 ? (string) $amount : null;
+        }
+
+        if (is_string($amount)) {
+            $normalized = AmountGuard::normalizeDecimal($amount);
+
+            return ($normalized !== null && $normalized !== '0' && $normalized[0] !== '-') ? $normalized : null;
+        }
+
+        if (is_float($amount)) {
+            if (!is_finite($amount) || $amount <= 0.0) {
+                return null;
+            }
+
+            $raw = (string) $amount;
+            if (!str_contains($raw, 'E') && !str_contains($raw, 'e')) {
+                $normalized = AmountGuard::normalizeDecimal($raw);
+                if ($normalized !== null && $normalized !== '0' && $normalized[0] !== '-') {
+                    return $normalized;
+                }
+            }
+
+            try {
+                return PaymosMapper::formatDecimalAmount($amount, max($decimals, 12));
+            } catch (\InvalidArgumentException) {
+                return null;
+            }
+        }
+
+        return null;
     }
 
     private static function parseEnvString(?string $value, bool $parse): ?string

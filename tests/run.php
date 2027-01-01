@@ -1148,9 +1148,18 @@ function test_h3_deterministic_refund_key_and_concurrent_guard(): void
     $child2 = $txService->createTransaction(null, $parent, TransactionRecord::TYPE_REFUND);
     $child2->hash = 'attempt_hash_2';
 
+    $paidInvoice777 = [
+        'invoice_id' => 'inv_777',
+        'project_id' => 'prj_craft_1',
+        'status' => 'paid',
+        'is_test' => true,
+        'order' => ['external_id' => 'parent_hash_777', 'amount' => '30.00', 'currency' => 'USD'],
+    ];
     $transport = new MockTransport([
-        json_response(201, ['withdrawal_id' => 'wdr_777', 'status' => 'created']),
-        json_response(200, ['withdrawal_id' => 'wdr_777', 'status' => 'created']),
+        json_response(200, $paidInvoice777),
+        json_response(201, ['withdrawal_id' => 'wdr_777', 'invoice_id' => 'inv_777', 'project_id' => 'prj_craft_1', 'status' => 'created', 'is_test' => true]),
+        json_response(200, $paidInvoice777),
+        json_response(200, ['withdrawal_id' => 'wdr_777', 'invoice_id' => 'inv_777', 'project_id' => 'prj_craft_1', 'status' => 'created', 'is_test' => true]),
     ]);
     $gw = make_gateway($transport);
 
@@ -1161,8 +1170,13 @@ function test_h3_deterministic_refund_key_and_concurrent_guard(): void
     $r2 = $gw->refund($child2);
     assert_true($r2->isProcessing());
 
-    $b1 = json_decode($transport->requests()[0]['body'], true, 512, JSON_THROW_ON_ERROR);
-    $b2 = json_decode($transport->requests()[1]['body'], true, 512, JSON_THROW_ON_ERROR);
+    assert_eq('GET', $transport->requests()[0]['method']);
+    assert_true(str_ends_with($transport->requests()[0]['url'], '/v1/invoices/inv_777'));
+    assert_eq('POST', $transport->requests()[1]['method']);
+    assert_eq('GET', $transport->requests()[2]['method']);
+    assert_eq('POST', $transport->requests()[3]['method']);
+    $b1 = json_decode($transport->requests()[1]['body'], true, 512, JSON_THROW_ON_ERROR);
+    $b2 = json_decode($transport->requests()[3]['body'], true, 512, JSON_THROW_ON_ERROR);
     assert_eq('craft_refund_parent_hash_777', $b1['external_order_id']);
     assert_eq($b1['external_order_id'], $b2['external_order_id']);
     assert_true(strlen($b1['external_order_id']) <= 200);
@@ -1658,15 +1672,24 @@ function test_reaudit_high2_refund_retry_key_after_timeout_vs_confirmed_cancelle
     $timeoutChild->code = 'gateway_error';
     $txService->add($timeoutChild);
 
+    $paidInvoice45 = [
+        'invoice_id' => 'inv_retry_45',
+        'project_id' => 'prj_craft_1',
+        'status' => 'paid',
+        'is_test' => true,
+        'order' => ['external_id' => 'parent_retry_hash', 'amount' => '45.00', 'currency' => 'USD'],
+    ];
+
     $attempt0 = $txService->createTransaction(null, $parent, TransactionRecord::TYPE_REFUND);
     $attempt0->hash = 'child_attempt_0';
     $transport0 = new MockTransport([
-        json_response(201, ['withdrawal_id' => 'wdr_try_0', 'status' => 'created']),
+        json_response(200, $paidInvoice45),
+        json_response(201, ['withdrawal_id' => 'wdr_try_0', 'invoice_id' => 'inv_retry_45', 'project_id' => 'prj_craft_1', 'status' => 'created', 'is_test' => true]),
     ]);
     $gw0 = make_gateway($transport0);
     $res0 = $gw0->refund($attempt0);
     assert_true($res0->isProcessing());
-    $body0 = json_decode($transport0->requests()[0]['body'], true, 512, JSON_THROW_ON_ERROR);
+    $body0 = json_decode($transport0->requests()[1]['body'], true, 512, JSON_THROW_ON_ERROR);
     assert_eq('craft_refund_parent_retry_hash', $body0['external_order_id']);
 
     // Save the processing child + confirmed withdrawal.cancelled child for wdr_try_0
@@ -1684,13 +1707,14 @@ function test_reaudit_high2_refund_retry_key_after_timeout_vs_confirmed_cancelle
     $attempt1 = $txService->createTransaction(null, $parent, TransactionRecord::TYPE_REFUND);
     $attempt1->hash = 'child_attempt_1';
     $transport1 = new MockTransport([
-        json_response(201, ['withdrawal_id' => 'wdr_try_1', 'status' => 'created']),
+        json_response(200, $paidInvoice45),
+        json_response(201, ['withdrawal_id' => 'wdr_try_1', 'invoice_id' => 'inv_retry_45', 'project_id' => 'prj_craft_1', 'status' => 'created', 'is_test' => true]),
     ]);
     $gw1 = make_gateway($transport1);
     $res1 = $gw1->refund($attempt1);
     assert_true($res1->isProcessing());
     assert_eq('wdr_try_1', $res1->getTransactionReference());
-    $body1 = json_decode($transport1->requests()[0]['body'], true, 512, JSON_THROW_ON_ERROR);
+    $body1 = json_decode($transport1->requests()[1]['body'], true, 512, JSON_THROW_ON_ERROR);
     assert_eq('craft_refund_parent_retry_hash_r1', $body1['external_order_id']);
 
     // (c) parseParentHashFromRefundExternalOrderId & getTransactionHashFromWebhook strip _r{n} cleanly
@@ -2857,6 +2881,168 @@ function test_r10_a4_09_whsec_prefix_parity_in_settings_and_webhook(): void
     assert_problem_response($gwMismatch->processWebHook(), 500, 'webhook_environment_mismatch', 'Internal Server Error');
     assert_true(!(new CraftEventStore())->isCommitted('evt_r10_whsec_mismatch'));
     assert_eq(0, count($transport->requests()));
+}
+
+function test_class2_refund_guards_amount_currency_live_invoice_env_project_paid_over_and_response_parity(): void
+{
+    $makeParentAndChild = static function (): array {
+        reset_env();
+        $txService = CommercePlugin::getInstance()->getTransactions();
+        $parent = new Transaction();
+        $parent->gatewayId = 7;
+        $parent->hash = 'parent_sec_100';
+        $parent->reference = 'inv_sec_100';
+        $parent->type = TransactionRecord::TYPE_PURCHASE;
+        $parent->status = TransactionRecord::STATUS_SUCCESS;
+        $parent->amount = 30.00;
+        $parent->paymentAmount = 30.00;
+        $parent->currency = 'USD';
+        $parent->paymentCurrency = 'USD';
+        $txService->add($parent);
+
+        $child = $txService->createTransaction(null, $parent, TransactionRecord::TYPE_REFUND);
+        $child->hash = 'child_sec_100';
+
+        return [$parent, $child];
+    };
+
+    // 1. Partial, sub-cent, zero, negative, NaN, and INF refund amounts fail closed with 0 HTTP requests
+    foreach ([15.00, 29.999, '29.99', 30.01, 0.0, -5.0, NAN, INF] as $badAmount) {
+        [, $child] = $makeParentAndChild();
+        $child->paymentAmount = $badAmount;
+        $transport = new MockTransport([]);
+        $res = make_gateway($transport)->refund($child);
+        assert_true(!$res->isSuccessful() && !$res->isProcessing(), 'Bad refund amount must fail closed');
+        assert_eq('amount_mismatch', $res->getCode());
+        assert_eq(0, count($transport->requests()), 'Amount mismatch must fail before any API call');
+    }
+
+    // 2. Currency mismatch fails closed with 0 HTTP requests
+    [, $childCur] = $makeParentAndChild();
+    $childCur->paymentCurrency = 'EUR';
+    $transportCur = new MockTransport([]);
+    $resCur = make_gateway($transportCur)->refund($childCur);
+    assert_true(!$resCur->isSuccessful() && !$resCur->isProcessing());
+    assert_eq('currency_mismatch', $resCur->getCode());
+    assert_eq(0, count($transportCur->requests()));
+
+    // 3. Live invoice paid_over is explicitly rejected for full refund mode with 0 POST /v1/refunds
+    [, $childOver] = $makeParentAndChild();
+    $transportOver = new MockTransport([
+        json_response(200, [
+            'invoice_id' => 'inv_sec_100',
+            'project_id' => 'prj_craft_1',
+            'status' => 'paid_over',
+            'is_test' => true,
+            'order' => ['external_id' => 'parent_sec_100', 'amount' => '30.00', 'currency' => 'USD'],
+        ]),
+    ]);
+    $resOver = make_gateway($transportOver)->refund($childOver);
+    assert_true(!$resOver->isSuccessful() && !$resOver->isProcessing());
+    assert_eq('overpayment_refund_unsupported', $resOver->getCode());
+    assert_eq(1, count($transportOver->requests()), 'Must stop after GET /v1/invoices/{id} without calling POST /v1/refunds');
+    assert_eq('GET', $transportOver->requests()[0]['method']);
+
+    // 4. Non-paid live invoice statuses fail closed without calling POST /v1/refunds
+    foreach (['pending', 'awaiting_client', 'confirming', 'expired', 'cancelled', 'underpaid'] as $badStatus) {
+        [, $childSt] = $makeParentAndChild();
+        $transportSt = new MockTransport([
+            json_response(200, [
+                'invoice_id' => 'inv_sec_100',
+                'project_id' => 'prj_craft_1',
+                'status' => $badStatus,
+                'is_test' => true,
+                'order' => ['external_id' => 'parent_sec_100', 'amount' => '30.00', 'currency' => 'USD'],
+            ]),
+        ]);
+        $resSt = make_gateway($transportSt)->refund($childSt);
+        assert_true(!$resSt->isSuccessful() && !$resSt->isProcessing(), "Status {$badStatus} must fail closed");
+        assert_eq('invoice_not_refundable', $resSt->getCode());
+        assert_eq(1, count($transportSt->requests()));
+    }
+
+    // 5. Live invoice is_test mismatch (cross-env or non-bool or missing) fails closed before POST /v1/refunds
+    foreach ([
+        ['sandbox' => false, 'invoice' => ['invoice_id' => 'inv_sec_100', 'project_id' => 'prj_craft_1', 'status' => 'paid', 'is_test' => true]],
+        ['sandbox' => true, 'invoice' => ['invoice_id' => 'inv_sec_100', 'project_id' => 'prj_craft_1', 'status' => 'paid', 'is_test' => false]],
+        ['sandbox' => true, 'invoice' => ['invoice_id' => 'inv_sec_100', 'project_id' => 'prj_craft_1', 'status' => 'paid', 'is_test' => 'true']],
+        ['sandbox' => true, 'invoice' => ['invoice_id' => 'inv_sec_100', 'project_id' => 'prj_craft_1', 'status' => 'paid']],
+    ] as $case) {
+        [, $childEnv] = $makeParentAndChild();
+        $transportEnv = new MockTransport([json_response(200, $case['invoice'])]);
+        $resEnv = make_gateway($transportEnv, sandbox: $case['sandbox'])->refund($childEnv);
+        assert_true(!$resEnv->isSuccessful() && !$resEnv->isProcessing());
+        assert_eq('environment_mismatch', $resEnv->getCode());
+        assert_eq(1, count($transportEnv->requests()));
+    }
+
+    // 6. Live invoice project_id mismatch fails closed before POST /v1/refunds
+    [, $childProj] = $makeParentAndChild();
+    $transportProj = new MockTransport([
+        json_response(200, [
+            'invoice_id' => 'inv_sec_100',
+            'project_id' => 'prj_other_999',
+            'status' => 'paid',
+            'is_test' => true,
+        ]),
+    ]);
+    $resProj = make_gateway($transportProj)->refund($childProj);
+    assert_true(!$resProj->isSuccessful() && !$resProj->isProcessing());
+    assert_eq('project_mismatch', $resProj->getCode());
+    assert_eq(1, count($transportProj->requests()));
+
+    // 7. Invalid refund response parity (is_test, project_id, invoice_id) fails closed
+    $validLiveInvoice = [
+        'invoice_id' => 'inv_sec_100',
+        'project_id' => 'prj_craft_1',
+        'status' => 'paid',
+        'is_test' => false,
+        'order' => ['external_id' => 'parent_sec_100', 'amount' => '30.00', 'currency' => 'USD'],
+    ];
+    foreach ([
+        [
+            'refund' => ['withdrawal_id' => 'wdr_bad_env', 'invoice_id' => 'inv_sec_100', 'project_id' => 'prj_craft_1', 'status' => 'created', 'is_test' => true],
+            'code' => 'environment_mismatch',
+        ],
+        [
+            'refund' => ['withdrawal_id' => 'wdr_missing_env', 'invoice_id' => 'inv_sec_100', 'project_id' => 'prj_craft_1', 'status' => 'created'],
+            'code' => 'environment_mismatch',
+        ],
+        [
+            'refund' => ['withdrawal_id' => 'wdr_bad_proj', 'invoice_id' => 'inv_sec_100', 'project_id' => 'prj_evil', 'status' => 'created', 'is_test' => false],
+            'code' => 'project_mismatch',
+        ],
+        [
+            'refund' => ['withdrawal_id' => 'wdr_bad_inv', 'invoice_id' => 'inv_other_999', 'project_id' => 'prj_craft_1', 'status' => 'created', 'is_test' => false],
+            'code' => 'invoice_mismatch',
+        ],
+    ] as $case) {
+        [, $childResp] = $makeParentAndChild();
+        $transportResp = new MockTransport([
+            json_response(200, $validLiveInvoice),
+            json_response(201, $case['refund']),
+        ]);
+        $resResp = make_gateway($transportResp, sandbox: false)->refund($childResp);
+        assert_true(!$resResp->isSuccessful() && !$resResp->isProcessing(), 'Invalid refund response must fail closed');
+        assert_eq($case['code'], $resResp->getCode());
+    }
+
+    // 8. Valid live full refund with exact amount/currency/env/project/invoice parity succeeds
+    [, $childOk] = $makeParentAndChild();
+    $childOk->paymentAmount = '30.00';
+    $transportOk = new MockTransport([
+        json_response(200, $validLiveInvoice),
+        json_response(201, [
+            'withdrawal_id' => 'wdr_ok_live_100',
+            'invoice_id' => 'inv_sec_100',
+            'project_id' => 'prj_craft_1',
+            'status' => 'created',
+            'is_test' => false,
+        ]),
+    ]);
+    $resOk = make_gateway($transportOk, sandbox: false)->refund($childOk);
+    assert_true($resOk->isProcessing());
+    assert_eq('wdr_ok_live_100', $resOk->getTransactionReference());
 }
 
 $count = 0;
